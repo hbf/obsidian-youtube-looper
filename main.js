@@ -318,8 +318,8 @@ function openOverlay(init, startInEdit) {
       console.log('[youtube-looper] load timeout', 'state', state, 'time', time, 'duration', length);
       setPlayerInteractive(true);
       showError(state === 3
-        ? 'YouTube is buffering. Tap the player controls to retry, or open the video in YouTube.'
-        : 'YouTube did not start (player state ' + state + '). Tap the player controls or retry.');
+        ? 'YouTube is buffering. Scrub its timeline slightly, then tap its bottom Play control. Or open the video in YouTube.'
+        : 'YouTube did not start (player state ' + state + '). Tap YouTube’s Play control or retry.');
     }, 18000);
   }
 
@@ -330,7 +330,7 @@ function openOverlay(init, startInEdit) {
       const state = player.getPlayerState();
       if (state === 1 || state === 2 || state === 0) return;
       setPlayerInteractive(true);
-      msg.textContent = 'Still loading? Tap the YouTube player to start.';
+      msg.textContent = 'Still loading? Scrub YouTube’s timeline slightly, then tap its bottom Play control.';
     }, 4500);
   }
 
@@ -353,7 +353,7 @@ function openOverlay(init, startInEdit) {
     const events = {
       onReady: () => {
         console.log('[youtube-looper] player ready');
-        msg.textContent = useHosted() ? 'Tap the YouTube player if it does not start.' : '';
+        msg.textContent = useHosted() ? 'If it stays loading, scrub YouTube’s timeline slightly, then tap its bottom Play control.' : '';
         if (s.mute) player.mute(); else player.unMute();
         player.setPlaybackRate(s.speed);
         duration = player.getDuration() || 0;
@@ -382,7 +382,7 @@ function openOverlay(init, startInEdit) {
         clearTimeout(loadWatchdog);
         clearTimeout(directTapTimer);
         setPlayerInteractive(true);
-        msg.textContent = 'Autoplay was blocked. Tap the YouTube player to start.';
+        msg.textContent = 'Autoplay was blocked. Use YouTube’s Play control.';
       },
     };
     if (useHosted()) {
