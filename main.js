@@ -1,6 +1,6 @@
 'use strict';
 // YouTube Looper — single file, no dependencies besides Obsidian's Plugin class.
-const { Plugin } = require('obsidian');
+const { Plugin, MarkdownView } = require('obsidian');
 
 const RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
 const ERRORS = {
@@ -54,6 +54,49 @@ function buildLink(s) {
   if (s.speed !== 1) p.set('speed', s.speed);
   p.set('ytl', '1');
   return `https://youtu.be/${s.id}?${p}`;
+}
+
+function updateClipUrl(href, s) {
+  const u = new URL(href);
+  if (parseLink(href)?.id !== s.id) return null;
+  for (const key of ['t', 'start', 'end', 'loop', 'mute', 'speed', 'ytl']) u.searchParams.delete(key);
+  if (s.start != null) u.searchParams.set('t', String(Math.floor(s.start)));
+  if (s.end != null) u.searchParams.set('end', String(Math.floor(s.end)));
+  if (s.loop) u.searchParams.set('loop', '1');
+  if (s.mute) u.searchParams.set('mute', '1');
+  if (s.speed !== 1) u.searchParams.set('speed', String(s.speed));
+  u.searchParams.set('ytl', '1');
+  return u.toString();
+}
+
+const MARKDOWN_LINK_DESTINATION = /\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+[^)\n]*)?\)/g;
+
+function canonicalUrl(href) {
+  try { return new URL(href).href; } catch (e) { return null; }
+}
+
+function findSourceDestination(editor, source, href) {
+  if (!editor || !source || !href) return null;
+  const wanted = canonicalUrl(href);
+  if (!wanted) return null;
+  const start = Math.max(0, source.lineStart | 0);
+  const end = Math.min(editor.lineCount() - 1, source.lineEnd | 0);
+  const matches = [];
+  for (let lineNo = start; lineNo <= end; lineNo++) {
+    const line = editor.getLine(lineNo);
+    MARKDOWN_LINK_DESTINATION.lastIndex = 0;
+    let match;
+    while ((match = MARKDOWN_LINK_DESTINATION.exec(line))) {
+      const captured = match[1];
+      const wrapped = captured.startsWith('<') && captured.endsWith('>');
+      const raw = wrapped ? captured.slice(1, -1) : captured;
+      if (canonicalUrl(raw) !== wanted) continue;
+      const capturedAt = match.index + match[0].indexOf(captured);
+      const ch = capturedAt + (wrapped ? 1 : 0);
+      matches.push({ from: { line: lineNo, ch }, to: { line: lineNo, ch: ch + raw.length } });
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function fmt(t) {
@@ -160,7 +203,7 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
 
 let current = null; // { close() }
 
-function openOverlay(init, startInEdit) {
+function openOverlay(init, startInEdit, source) {
   if (current) current.close();
 
   const s = Object.assign({ id: null, start: null, end: null, loop: true, mute: false, speed: 1 }, init);
@@ -168,6 +211,7 @@ function openOverlay(init, startInEdit) {
   let mode = null;            // 'start' | 'end' (edit mode only)
   let player = null, timer = null;
   let copied = false, copiedTimer = null;
+  let updated = false;
   let duration = 0, pos = 0, holdUntil = 0, dragging = false;
   let loadWatchdog = null;
   let directTapTimer = null;
@@ -209,7 +253,7 @@ function openOverlay(init, startInEdit) {
   const speedRow = el('div', 'ytl-row', null, root);
   const speedBtns = RATES.map((r) => {
     const b = el('button', 'ytl-btn ytl-grow ytl-small', r + '×', speedRow);
-    b.onclick = () => { s.speed = r; if (player) player.setPlaybackRate(r); refresh(); };
+    b.onclick = () => { s.speed = r; updated = false; if (player) player.setPlaybackRate(r); refresh(); };
     return b;
   });
 
@@ -219,6 +263,8 @@ function openOverlay(init, startInEdit) {
   const startBtn = el('button', 'ytl-btn ytl-grow', 'Start', modes);
   const endBtn = el('button', 'ytl-btn ytl-grow', 'End', modes);
   const copyBtn = el('button', 'ytl-btn ytl-grow', 'Copy Link', modes);
+  const updateRow = el('div', 'ytl-row', null, panel);
+  const updateBtn = el('button', 'ytl-btn ytl-grow', 'Update Link', updateRow);
   const opts = el('div', 'ytl-row', null, panel);
   const loopBtn = el('button', 'ytl-btn ytl-grow', '', opts);
   const muteBtn = el('button', 'ytl-btn ytl-grow', '', opts);
@@ -243,6 +289,10 @@ function openOverlay(init, startInEdit) {
     startBtn.classList.toggle('ytl-on', mode === 'start');
     endBtn.classList.toggle('ytl-on', mode === 'end');
     copyBtn.disabled = !valid();
+    const target = source && source.getTarget ? source.getTarget() : null;
+    updateBtn.disabled = !valid() || !target;
+    updateBtn.title = target ? 'Update the source Markdown link (undo with Cmd/Ctrl+Z).' : 'Source link is unavailable or ambiguous; use Copy Link instead.';
+    updateBtn.textContent = updated ? 'Updated ✓' : 'Update Link';
     copyBtn.textContent = copied ? 'Copied ✓' : 'Copy Link';
     loopBtn.textContent = 'Loop ' + (s.loop ? 'on' : 'off');
     muteBtn.textContent = s.mute ? 'Muted' : 'Sound on';
@@ -260,6 +310,7 @@ function openOverlay(init, startInEdit) {
     if (!edit) return;
     if (player) player.pauseVideo();
     copied = false;
+    updated = false;
     if (mode === 'start') s.start = Math.floor(pos);
     if (mode === 'end') s.end = Math.floor(pos);
   }
@@ -270,6 +321,7 @@ function openOverlay(init, startInEdit) {
     mode = m;
     const key = m;
     copied = false;
+    updated = false;
     if (s[key] == null) s[key] = Math.floor(pos);
     else seek(s[key]);
     if (player) player.pauseVideo();
@@ -434,8 +486,17 @@ function openOverlay(init, startInEdit) {
     copiedTimer = setTimeout(() => { copied = false; refresh(); }, 1500);
     refresh();
   };
-  loopBtn.onclick = () => { s.loop = !s.loop; refresh(); };
-  muteBtn.onclick = () => { s.mute = !s.mute; if (player) (s.mute ? player.mute() : player.unMute()); refresh(); };
+  updateBtn.onclick = () => {
+    const target = source && source.getTarget ? source.getTarget() : null;
+    const href = source && source.href;
+    const replacement = href && updateClipUrl(href, s);
+    if (!target || !replacement || !source.replace || !source.replace(target, replacement)) return;
+    source.href = replacement;
+    updated = true;
+    refresh();
+  };
+  loopBtn.onclick = () => { s.loop = !s.loop; updated = false; refresh(); };
+  muteBtn.onclick = () => { s.mute = !s.mute; updated = false; if (player) (s.mute ? player.mute() : player.unMute()); refresh(); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
 
@@ -456,6 +517,8 @@ function openOverlay(init, startInEdit) {
 /* ---------- Live Preview thumbnails ---------- */
 
 const LINK_RE = /\[[^\]]*\]\((https:\/\/(?:youtu\.be|www\.youtube\.com)\/[^)\s]*[?&]ytl=1[^)\s]*)\)/g;
+const liveEditorViews = new Set();
+const readingSources = new WeakMap();
 
 function livePreviewThumbs() {
   const { ViewPlugin, Decoration, WidgetType } = require('@codemirror/view');
@@ -488,8 +551,9 @@ function livePreviewThumbs() {
   }
 
   return ViewPlugin.fromClass(class {
-    constructor(view) { this.decorations = build(view); }
+    constructor(view) { this.editorView = view; liveEditorViews.add(view); this.decorations = build(view); }
     update(u) { if (u.docChanged || u.viewportChanged) this.decorations = build(u.view); }
+    destroy() { liveEditorViews.delete(this.editorView); }
   }, { decorations: (v) => v.decorations });
 }
 
@@ -499,10 +563,38 @@ module.exports = class YouTubeLooper extends Plugin {
   onload() {
     console.log('[youtube-looper] loaded');
     // Reading view: show a thumbnail inside each clip link.
-    this.registerMarkdownPostProcessor((container) => {
+    const sourceFor = (path, lineStart, lineEnd, href, cmView) => {
+      if (!path || lineStart == null || lineEnd == null) return null;
+      const source = { path, lineStart, lineEnd, href };
+      const findEditor = () => {
+        const leaves = this.app.workspace.getLeavesOfType('markdown')
+          .filter((leaf) => leaf.view.file && leaf.view.file.path === path);
+        const leaf = cmView
+          ? leaves.find((item) => item.view.editor && item.view.editor.cm === cmView)
+          : leaves.find((item) => item.view === this.app.workspace.getActiveViewOfType(MarkdownView)) || (leaves.length === 1 ? leaves[0] : null);
+        return leaf && leaf.view.editor;
+      };
+      source.getTarget = () => findSourceDestination(findEditor(), source, source.href);
+      source.replace = (target, replacement) => {
+        const editor = findEditor();
+        if (!editor) return false;
+        editor.replaceRange(replacement, target.from, target.to);
+        return true;
+      };
+      return source;
+    };
+
+    this.registerMarkdownPostProcessor((container, context) => {
       container.querySelectorAll('a').forEach((a) => {
         const p = parseLink(a.getAttribute('href') || '');
-        if (!p || a.classList.contains('ytl-link')) return;
+        if (!p) return;
+        let source = null;
+        try {
+          const section = context.getSectionInfo(a);
+          if (section) source = sourceFor(context.sourcePath, section.lineStart, section.lineEnd, a.href);
+        } catch (e) { /* Rendered link can still be played and copied. */ }
+        if (source) readingSources.set(a, source);
+        if (a.classList.contains('ytl-link')) return;
         a.classList.add('ytl-link');
         const thumb = el('span', 'ytl-thumb');
         const img = el('img', null, null, thumb);
@@ -522,7 +614,18 @@ module.exports = class YouTubeLooper extends Plugin {
       if (!p) return;
       e.preventDefault();
       e.stopPropagation();
-      openOverlay(p, false);
+      let source = readingSources.get(a) || null;
+      if (!source) {
+        const view = [...liveEditorViews].find((candidate) => candidate.dom.contains(a));
+        if (view) {
+          try {
+            const line = view.state.doc.lineAt(view.posAtDOM(a)).number - 1;
+            const leaf = this.app.workspace.getLeavesOfType('markdown').find((item) => item.view.editor && item.view.editor.cm === view);
+            source = leaf && sourceFor(leaf.view.file.path, line, line, a.getAttribute('href') || a.getAttribute('data-ytl-href'), view);
+          } catch (err) { /* Keep playback available if the editor position is unavailable. */ }
+        }
+      }
+      openOverlay(p, false, source);
     }, true);
 
     this.addCommand({

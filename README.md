@@ -10,7 +10,7 @@ Create a clip link by adding `ytl=1` and the options you want to a YouTube URL:
 https://youtu.be/VIDEO_ID?t=12&end=20&loop=1&mute=1&speed=0.5&ytl=1
 ```
 
-The link remains a normal YouTube link when the plugin is unavailable; YouTube honors its `t` start time. In Obsidian, the plugin shows a thumbnail and opens the clip in a player overlay. Use the pencil button to set start and end positions, change loop and mute, and copy a Markdown clip link.
+The link remains a normal YouTube link when the plugin is unavailable; YouTube honors its `t` start time. In Obsidian, the plugin shows a thumbnail and opens the clip in a player overlay. Use the pencil button to set start and end positions, change loop and mute, then update the source link in place or copy a new Markdown clip link. In-place updates preserve the link label and can be undone with Obsidian's Undo command.
 
 The command **YouTube Looper: New clip from YouTube URL** opens the editor for a pasted YouTube URL. Supported URL forms are `youtu.be`, `youtube.com/watch?v=`, `/shorts/`, and `/embed/`.
 
