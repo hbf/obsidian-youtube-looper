@@ -22,6 +22,9 @@
   var rate = Number(q.get('rate')) || 1;
   var mute = q.get('mute') === '1';
   var player = null;
+  var apiTimer = null;
+  var playerTimer = null;
+  var playerReady = false;
 
   function send(type, data) {
     if (window.parent === window) return;
@@ -47,12 +50,15 @@
   }
 
   window.onYouTubeIframeAPIReady = function () {
+    clearTimeout(apiTimer);
     player = new YT.Player('player', {
       videoId: id, width: '100%', height: '100%',
-      playerVars: { controls: 0, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
+      playerVars: { controls: 1, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
                     fs: 0, iv_load_policy: 3, autoplay: 1, start: start },
       events: {
         onReady: function () {
+          playerReady = true;
+          clearTimeout(playerTimer);
           if (mute) player.mute();
           if (rate !== 1) player.setPlaybackRate(rate);
           player.playVideo();
@@ -62,8 +68,12 @@
         },
         onStateChange: status,
         onError: function (e) { send('error', { code: e.data }); },
+        onAutoplayBlocked: function () { send('autoplay-blocked', {}); },
       },
     });
+    playerTimer = setTimeout(function () {
+      if (!playerReady) send('error', { code: 'player-timeout' });
+    }, 15000);
   };
 
   window.addEventListener('message', function (e) {
@@ -81,6 +91,13 @@
 
   var tag = document.createElement('script');
   tag.src = 'https://www.youtube.com/iframe_api';
+  tag.onerror = function () {
+    clearTimeout(apiTimer);
+    send('error', { code: 'api-load' });
+  };
+  apiTimer = setTimeout(function () {
+    if (!window.YT || !window.YT.Player) send('error', { code: 'api-timeout' });
+  }, 12000);
   document.head.appendChild(tag);
 })();
 </script>

@@ -2,7 +2,6 @@
 // YouTube Looper — single file, no dependencies besides Obsidian's Plugin class.
 const { Plugin } = require('obsidian');
 
-// Diagnostic build: shown in the overlay and logged, since mobile has no console.
 const RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
 const ERRORS = {
   2: 'Invalid video id.',
@@ -11,6 +10,9 @@ const ERRORS = {
   101: 'Embedding disabled by the video owner.',
   150: 'Embedding disabled by the video owner.',
   153: 'YouTube rejected the embed (error 153: player configuration / referrer).',
+  'api-load': 'Could not download the YouTube player API.',
+  'api-timeout': 'The YouTube player API did not respond.',
+  'player-timeout': 'The YouTube player did not finish loading.',
 };
 
 /* ---------- link <-> state (pure) ---------- */
@@ -77,11 +79,23 @@ let ytPromise = null;
 function loadYT() {
   if (window.YT && window.YT.Player) return Promise.resolve();
   if (!ytPromise) {
-    ytPromise = new Promise((resolve) => {
+    ytPromise = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        ytPromise = null;
+        reject(new Error('YouTube player API timed out.'));
+      }, 12000);
       const prev = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => { if (prev) prev(); resolve(); };
+      window.onYouTubeIframeAPIReady = () => {
+        clearTimeout(timeout);
+        try { if (prev) prev(); } finally { resolve(); }
+      };
       const s = document.createElement('script');
       s.src = 'https://www.youtube.com/iframe_api';
+      s.onerror = () => {
+        clearTimeout(timeout);
+        ytPromise = null;
+        reject(new Error('Could not load the YouTube player API.'));
+      };
       document.head.appendChild(s);
     });
   }
@@ -119,7 +133,8 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
     else if (m.type === 'status') {
       st.time = m.time; st.duration = m.duration;
       if (m.state !== st.state) { st.state = m.state; if (events.onStateChange) events.onStateChange({ data: m.state }); }
-    } else if (m.type === 'error' && events.onError) events.onError({ data: m.code });
+    } else if (m.type === 'autoplay-blocked' && events.onAutoplayBlocked) events.onAutoplayBlocked();
+    else if (m.type === 'error' && events.onError) events.onError({ data: m.code });
   };
   window.addEventListener('message', onMsg);
   const poll = setInterval(() => { if (ready) send({ cmd: 'status' }); }, 250);
@@ -134,6 +149,7 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
     setPlaybackRate: (r) => send({ cmd: 'rate', rate: r }),
     mute: () => send({ cmd: 'mute' }),
     unMute: () => send({ cmd: 'unmute' }),
+    setInteractive: (enabled) => { frame.style.pointerEvents = enabled ? 'auto' : 'none'; },
     destroy() { clearInterval(poll); window.removeEventListener('message', onMsg); frame.remove(); },
   };
 }
@@ -151,6 +167,11 @@ function openOverlay(init, startInEdit) {
   let player = null, timer = null;
   let copied = false, copiedTimer = null;
   let duration = 0, pos = 0, holdUntil = 0, dragging = false;
+  let loadWatchdog = null;
+
+  // Links are often opened from an Obsidian editor with its soft keyboard active.
+  const focused = document.activeElement;
+  if (focused && focused !== document.body && typeof focused.blur === 'function') focused.blur();
 
   const root = el('div', 'ytl-overlay', null, document.body);
 
@@ -266,43 +287,90 @@ function openOverlay(init, startInEdit) {
 
   function showError(text) {
     console.log('[youtube-looper] player error:', text);
-    msg.textContent = text + ' (origin ' + location.origin + ') ';
+    clearTimeout(loadWatchdog);
+    msg.replaceChildren();
+    el('span', null, text, msg);
+    el('br', null, null, msg);
+    const retry = el('button', 'ytl-btn', 'Retry', msg);
+    retry.onclick = () => {
+      msg.textContent = 'Retrying…';
+      load();
+    };
+    el('span', null, ' ', msg);
     const a = el('a', null, 'Open on YouTube', msg);
     a.href = `https://youtu.be/${s.id}` + (s.start ? `?t=${s.start}` : '');
     a.target = '_blank';
+    a.rel = 'noopener';
+  }
+
+  function watchLoading() {
+    clearTimeout(loadWatchdog);
+    loadWatchdog = setTimeout(() => {
+      if (!player) return;
+      const state = player.getPlayerState();
+      if (state === 1 || state === 2 || state === 0) return;
+      showError('YouTube is still loading or buffering. Check the connection, then retry.');
+    }, 18000);
+  }
+
+  function setPlayerInteractive(enabled) {
+    if (!player) return;
+    if (player.setInteractive) player.setInteractive(enabled);
+    else if (player.getIframe) {
+      const frame = player.getIframe();
+      if (frame) frame.style.pointerEvents = enabled ? 'auto' : 'none';
+    }
   }
 
   async function load() {
     if (!s.id) { refresh(); return; }
-    console.log('[youtube-looper] origin', location.origin, 'ua', navigator.userAgent);
+    clearTimeout(loadWatchdog);
     if (player) { player.destroy(); player = null; }
     stage.replaceChildren();
+    msg.textContent = 'Loading video…';
     const events = {
       onReady: () => {
+        msg.textContent = '';
         if (s.mute) player.mute(); else player.unMute();
         player.setPlaybackRate(s.speed);
         duration = player.getDuration() || 0;
         player.playVideo();
+        watchLoading();
       },
       onStateChange: (e) => {
         playBtn.textContent = e.data === 1 ? '⏸' : '▶';
-        if (e.data === 1) player.setPlaybackRate(s.speed);
+        if (e.data === 1) {
+          clearTimeout(loadWatchdog);
+          msg.textContent = '';
+          setPlayerInteractive(false);
+          player.setPlaybackRate(s.speed);
+        } else if (e.data === 3 || e.data === -1 || e.data === 5) watchLoading();
         if (e.data === 0 && s.loop) { seek(s.start || 0); player.playVideo(); }
       },
       onError: (e) => showError(ERRORS[e.data] || ('YouTube error ' + e.data + '.')),
+      onAutoplayBlocked: () => {
+        clearTimeout(loadWatchdog);
+        setPlayerInteractive(true);
+        msg.textContent = 'Autoplay was blocked. Tap the YouTube player to start.';
+      },
     };
     if (useHosted()) {
-      msg.textContent = 'hosted player (iOS test; mute unsupported)';
       player = createHostedPlayer(stage, s.id, s.start || 0, s.speed, s.mute, events);
     } else {
-      await loadYT();
-      const q = new URLSearchParams({ enablejsapi: 1, controls: 0, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
-                                      fs: 0, iv_load_policy: 3, autoplay: 1, start: s.start || 0 });
-      const h = el('iframe', null, null, stage);
-      h.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
-      h.src = `https://www.youtube.com/embed/${s.id}?${q}`;
-      player = new window.YT.Player(h, { events });
+      try {
+        await loadYT();
+        const q = new URLSearchParams({ enablejsapi: 1, controls: 1, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
+                                        fs: 0, iv_load_policy: 3, autoplay: 1, start: s.start || 0 });
+        const h = el('iframe', null, null, stage);
+        h.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
+        h.src = `https://www.youtube.com/embed/${s.id}?${q}`;
+        player = new window.YT.Player(h, { events });
+      } catch (e) {
+        showError('Could not start the YouTube player. Check your connection and retry.');
+        return;
+      }
     }
+    watchLoading();
     refresh();
   }
 
@@ -341,7 +409,7 @@ function openOverlay(init, startInEdit) {
   document.addEventListener('keydown', onKey);
 
   function close() {
-    clearInterval(timer); clearTimeout(copiedTimer);
+    clearInterval(timer); clearTimeout(copiedTimer); clearTimeout(loadWatchdog);
     document.removeEventListener('keydown', onKey);
     if (player && player.destroy) player.destroy();
     root.remove();
