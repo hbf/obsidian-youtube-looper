@@ -1,7 +1,7 @@
 {
   "id": "youtube-looper",
   "name": "YouTube Looper",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "minAppVersion": "1.4.0",
   "description": "Convert YouTube links into clips and edit start, end, loop, mute, and speed settings.",
   "author": "Kaspar Fischer",

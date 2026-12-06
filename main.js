@@ -158,9 +158,9 @@ function findSourceDestination(editor, source, href) {
     const line = editor.getLine(lineNo);
     const markdownRanges = [];
     const ignored = ignoredSourceRanges(line);
-    MARKDOWN_LINK_DESTINATION.lastIndex = 0;
+    const markdownRegex = new RegExp(MARKDOWN_LINK_DESTINATION.source, 'g');
     let match;
-    while ((match = MARKDOWN_LINK_DESTINATION.exec(line))) {
+    while ((match = markdownRegex.exec(line))) {
       markdownRanges.push([match.index, match.index + match[0].length]);
       if (overlapsRange(ignored, match.index, match.index + match[0].length)) continue;
       const label = match[1];
@@ -180,9 +180,9 @@ function findSourceDestination(editor, source, href) {
         urlFrom: ch - match.index, urlTo: ch - match.index + raw.length,
       });
     }
-    BARE_YOUTUBE_URL.lastIndex = 0;
+    const bareRegex = new RegExp(BARE_YOUTUBE_URL.source, 'g');
     let bare;
-    while ((bare = BARE_YOUTUBE_URL.exec(line))) {
+    while ((bare = bareRegex.exec(line))) {
       let raw = bare[0];
       while (/[.,!?;:]$/.test(raw)) raw = raw.slice(0, -1);
       const from = bare.index, to = from + raw.length;

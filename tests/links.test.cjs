@@ -13,7 +13,7 @@ function loadHelpers() {
   const fetchCalls = [];
   class Plugin {}
   class MarkdownView {}
-  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle };';
+  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, MARKDOWN_LINK_DESTINATION, BARE_YOUTUBE_URL };';
   vm.runInNewContext(pluginSource + exposed, {
     module,
     URL,
@@ -30,7 +30,7 @@ function loadHelpers() {
   return { ...module.exports.__testHelpers, fetchCalls };
 }
 
-const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls } = loadHelpers();
+const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls, MARKDOWN_LINK_DESTINATION, BARE_YOUTUBE_URL } = loadHelpers();
 
 function mockEditor(...lines) {
   return { lineCount: () => lines.length, getLine: (line) => lines[line] };
@@ -113,6 +113,27 @@ test('finds and wraps bare URLs, while preserving existing Markdown link text', 
   const target = findSourceDestination(mockEditor(markdown), { lineStart: 0, lineEnd: 0 }, href);
   assert.equal(target.kind, 'markdown');
   assert.equal(convertSourceLink(target, withClipMarker(href)), `[My label](https://youtu.be/jNQXAC9IVRw?t=5&ytl=1)`);
+});
+
+test('source lookup does not reset the outer Markdown or bare URL scan', () => {
+  const href = 'https://youtu.be/AOdc3yo5lYM';
+  const markdown = `[${href}](${href})`;
+  const editor = mockEditor(markdown);
+  MARKDOWN_LINK_DESTINATION.lastIndex = 0;
+  assert.ok(MARKDOWN_LINK_DESTINATION.exec(markdown));
+  const markdownIndex = MARKDOWN_LINK_DESTINATION.lastIndex;
+  assert.ok(findSourceDestination(editor, { lineStart: 0, lineEnd: 0 }, href));
+  assert.equal(MARKDOWN_LINK_DESTINATION.lastIndex, markdownIndex);
+
+  const plain = `Video ${href}`;
+  const bareEditor = mockEditor(plain);
+  BARE_YOUTUBE_URL.lastIndex = 0;
+  assert.ok(BARE_YOUTUBE_URL.exec(plain));
+  const bareIndex = BARE_YOUTUBE_URL.lastIndex;
+  assert.ok(findSourceDestination(bareEditor, { lineStart: 0, lineEnd: 0 }, href));
+  assert.equal(BARE_YOUTUBE_URL.lastIndex, bareIndex);
+  MARKDOWN_LINK_DESTINATION.lastIndex = 0;
+  BARE_YOUTUBE_URL.lastIndex = 0;
 });
 
 test('replaces label and URL together while keeping the rest of the Markdown link', () => {
