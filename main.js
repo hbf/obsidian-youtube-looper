@@ -69,7 +69,42 @@ function updateClipUrl(href, s) {
   return u.toString();
 }
 
-const MARKDOWN_LINK_DESTINATION = /\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+[^)\n]*)?\)/g;
+const MARKDOWN_LINK_DESTINATION = /\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+[^)\n]*)?\)/g;
+
+function parseLabelTime(text) {
+  const pieces = text.split(/[:.]/).map(Number);
+  if (pieces.some((part) => !Number.isFinite(part))) return null;
+  if (pieces.length === 2) return pieces[0] * 60 + pieces[1];
+  if (pieces.length === 3) return pieces[0] * 3600 + pieces[1] * 60 + pieces[2];
+  return null;
+}
+
+function formatLabelTime(seconds, sample) {
+  const parts = sample.split(/[:.]/);
+  const separators = sample.match(/[:.]/g) || [];
+  const total = Math.max(0, Math.floor(seconds));
+  const values = parts.length === 3
+    ? [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
+    : [Math.floor(total / 60), total % 60];
+  if (values.length === 2 && total >= 3600) return fmt(total);
+  return values.map((value, i) => String(value).padStart(parts[i].length, '0'))
+    .reduce((out, value, i) => i ? out + separators[i - 1] + value : value, '');
+}
+
+function updateLinkLabel(label, oldState, newState) {
+  const pattern = /\b((?:\d{1,3}:)?\d{1,3}[:.]\d{2})\s*([–—-])\s*((?:\d{1,3}:)?\d{1,3}[:.]\d{2})\b/g;
+  const matches = [...label.matchAll(pattern)];
+  if (!matches.length) return label;
+  if (matches.length !== 1) return null;
+  const match = matches[0];
+  const oldStart = oldState.start == null ? 0 : oldState.start;
+  if (parseLabelTime(match[1]) !== oldStart || parseLabelTime(match[3]) !== oldState.end) return null;
+  const firstAt = match[0].indexOf(match[1]);
+  const secondAt = match[0].lastIndexOf(match[3]);
+  const separator = match[0].slice(firstAt + match[1].length, secondAt);
+  const replacement = formatLabelTime(newState.start, match[1]) + separator + formatLabelTime(newState.end, match[3]);
+  return label.slice(0, match.index) + replacement + label.slice(match.index + match[0].length);
+}
 
 function canonicalUrl(href) {
   try { return new URL(href).href; } catch (e) { return null; }
@@ -87,16 +122,36 @@ function findSourceDestination(editor, source, href) {
     MARKDOWN_LINK_DESTINATION.lastIndex = 0;
     let match;
     while ((match = MARKDOWN_LINK_DESTINATION.exec(line))) {
-      const captured = match[1];
+      const label = match[1];
+      const captured = match[2];
       const wrapped = captured.startsWith('<') && captured.endsWith('>');
       const raw = wrapped ? captured.slice(1, -1) : captured;
       if (canonicalUrl(raw) !== wanted) continue;
-      const capturedAt = match.index + match[0].indexOf(captured);
+      const openerAt = match[0].indexOf('](');
+      const destination = match[0].slice(openerAt + 2);
+      const leadingSpace = destination.match(/^\s*/)[0].length;
+      const capturedAt = match.index + openerAt + 2 + leadingSpace;
       const ch = capturedAt + (wrapped ? 1 : 0);
-      matches.push({ from: { line: lineNo, ch }, to: { line: lineNo, ch: ch + raw.length } });
+      matches.push({
+        from: { line: lineNo, ch: match.index },
+        to: { line: lineNo, ch: match.index + match[0].length },
+        text: match[0], label, labelFrom: 1, labelTo: 1 + label.length,
+        urlFrom: ch - match.index, urlTo: ch - match.index + raw.length,
+      });
     }
   }
   return matches.length === 1 ? matches[0] : null;
+}
+
+function replaceSourceLink(target, href, label) {
+  if (!target || label == null || !href) return null;
+  const edits = [
+    { from: target.labelFrom, to: target.labelTo, text: label },
+    { from: target.urlFrom, to: target.urlTo, text: href },
+  ].sort((a, b) => b.from - a.from);
+  let text = target.text;
+  for (const edit of edits) text = text.slice(0, edit.from) + edit.text + text.slice(edit.to);
+  return text;
 }
 
 function fmt(t) {
@@ -182,7 +237,7 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
     else if (m.type === 'error' && events.onError) events.onError({ data: m.code });
   };
   window.addEventListener('message', onMsg);
-  const poll = setInterval(() => { if (ready) send({ cmd: 'status' }); }, 250);
+  const poll = setInterval(() => { if (ready) send({ cmd: 'status' }); }, 100);
 
   return {
     getCurrentTime: () => st.time,
@@ -208,13 +263,12 @@ function openOverlay(init, startInEdit, source) {
 
   const s = Object.assign({ id: null, start: null, end: null, loop: true, mute: false, speed: 1 }, init);
   let edit = !!startInEdit;
-  let mode = null;            // 'start' | 'end' (edit mode only)
+  let mode = 'play';          // 'start' | 'end' | 'play' (edit mode)
   let player = null, timer = null;
-  let copied = false, copiedTimer = null;
-  let updated = false;
   let duration = 0, pos = 0, holdUntil = 0, dragging = false;
   let loadWatchdog = null;
   let directTapTimer = null;
+  const sourceTarget = source && source.getTarget ? source.getTarget() : null;
 
   // Links are often opened from an Obsidian editor with its soft keyboard active.
   const focused = document.activeElement;
@@ -242,7 +296,7 @@ function openOverlay(init, startInEdit, source) {
   const playBtn = el('button', 'ytl-btn', '▶', bar);
   const label = el('span', 'ytl-time', '0:00', bar);
   const range = el('input', 'ytl-range', null, bar);
-  range.type = 'range'; range.step = 1; range.min = 0; range.max = 100; range.value = 0;
+  range.type = 'range'; range.step = 0.1; range.min = 0; range.max = 100; range.value = 0;
 
   // nudge and speed (view and edit mode)
   const nudges = el('div', 'ytl-row', null, root);
@@ -253,7 +307,7 @@ function openOverlay(init, startInEdit, source) {
   const speedRow = el('div', 'ytl-row', null, root);
   const speedBtns = RATES.map((r) => {
     const b = el('button', 'ytl-btn ytl-grow ytl-small', r + '×', speedRow);
-    b.onclick = () => { s.speed = r; updated = false; if (player) player.setPlaybackRate(r); refresh(); };
+    b.onclick = () => { s.speed = r; if (player) player.setPlaybackRate(r); refresh(); };
     return b;
   });
 
@@ -262,9 +316,10 @@ function openOverlay(init, startInEdit, source) {
   const modes = el('div', 'ytl-row', null, panel);
   const startBtn = el('button', 'ytl-btn ytl-grow', 'Start', modes);
   const endBtn = el('button', 'ytl-btn ytl-grow', 'End', modes);
-  const copyBtn = el('button', 'ytl-btn ytl-grow', 'Copy Link', modes);
-  const updateRow = el('div', 'ytl-row', null, panel);
-  const updateBtn = el('button', 'ytl-btn ytl-grow', 'Update Link', updateRow);
+  const playModeBtn = el('button', 'ytl-btn ytl-grow', 'Play', modes);
+  const actions = el('div', 'ytl-row', null, panel);
+  const copyBtn = el('button', 'ytl-btn ytl-grow', 'Copy Link & Close', actions);
+  const updateBtn = el('button', 'ytl-btn ytl-grow', 'Update & Close', actions);
   const opts = el('div', 'ytl-row', null, panel);
   const loopBtn = el('button', 'ytl-btn ytl-grow', '', opts);
   const muteBtn = el('button', 'ytl-btn ytl-grow', '', opts);
@@ -288,12 +343,17 @@ function openOverlay(init, startInEdit, source) {
     endBtn.textContent = 'End ' + (s.end != null ? fmt(s.end) : '–');
     startBtn.classList.toggle('ytl-on', mode === 'start');
     endBtn.classList.toggle('ytl-on', mode === 'end');
+    playModeBtn.classList.toggle('ytl-on', mode === 'play');
+    startBtn.setAttribute('aria-pressed', String(mode === 'start'));
+    endBtn.setAttribute('aria-pressed', String(mode === 'end'));
+    playModeBtn.setAttribute('aria-pressed', String(mode === 'play'));
+    playModeBtn.title = 'Play mode: scrubbing moves the playback head without changing Start or End.';
     copyBtn.disabled = !valid();
-    const target = source && source.getTarget ? source.getTarget() : null;
-    updateBtn.disabled = !valid() || !target;
-    updateBtn.title = target ? 'Update the source Markdown link (undo with Cmd/Ctrl+Z).' : 'Source link is unavailable or ambiguous; use Copy Link instead.';
-    updateBtn.textContent = updated ? 'Updated ✓' : 'Update Link';
-    copyBtn.textContent = copied ? 'Copied ✓' : 'Copy Link';
+    const labelCanUpdate = sourceTarget && updateLinkLabel(sourceTarget.label, parseLink(source.href), s) != null;
+    updateBtn.disabled = !valid() || !sourceTarget || !labelCanUpdate;
+    updateBtn.title = labelCanUpdate ? 'Update the source Markdown link (undo with Cmd/Ctrl+Z).' : 'Source link or time range cannot be matched safely; use Copy Link instead.';
+    updateBtn.textContent = 'Update & Close';
+    copyBtn.textContent = 'Copy Link & Close';
     loopBtn.textContent = 'Loop ' + (s.loop ? 'on' : 'off');
     muteBtn.textContent = s.mute ? 'Muted' : 'Sound on';
     speedBtns.forEach((b, i) => b.classList.toggle('ytl-on', RATES[i] === s.speed));
@@ -309,8 +369,6 @@ function openOverlay(init, startInEdit, source) {
   function afterUserSeek() {
     if (!edit) return;
     if (player) player.pauseVideo();
-    copied = false;
-    updated = false;
     if (mode === 'start') s.start = Math.floor(pos);
     if (mode === 'end') s.end = Math.floor(pos);
   }
@@ -318,13 +376,12 @@ function openOverlay(init, startInEdit, source) {
   function nudge(d) { seek(pos + d); afterUserSeek(); refresh(); }
 
   function enterMode(m) {
+    if ((m === 'start' || m === 'end') && player && player.getPlayerState() === 1) player.pauseVideo();
     mode = m;
-    const key = m;
-    copied = false;
-    updated = false;
-    if (s[key] == null) s[key] = Math.floor(pos);
-    else seek(s[key]);
-    if (player) player.pauseVideo();
+    if (m === 'start' || m === 'end') {
+      if (s[m] == null) s[m] = Math.floor(pos);
+      else seek(s[m]);
+    }
     refresh();
   }
 
@@ -370,8 +427,8 @@ function openOverlay(init, startInEdit, source) {
       console.log('[youtube-looper] load timeout', 'state', state, 'time', time, 'duration', length);
       setPlayerInteractive(true);
       showError(state === 3
-        ? 'YouTube is buffering. Scrub its timeline slightly, then tap its bottom Play control. Or open the video in YouTube.'
-        : 'YouTube did not start (player state ' + state + '). Tap YouTube’s Play control or retry.');
+        ? 'YouTube is buffering. Manually scrub its timeline slightly, then tap its Play button directly. Or open the video in YouTube.'
+        : 'YouTube did not start (player state ' + state + '). Tap YouTube’s Play button directly or retry.');
     }, 18000);
   }
 
@@ -382,7 +439,7 @@ function openOverlay(init, startInEdit, source) {
       const state = player.getPlayerState();
       if (state === 1 || state === 2 || state === 0) return;
       setPlayerInteractive(true);
-      msg.textContent = 'Still loading? Scrub YouTube’s timeline slightly, then tap its bottom Play control.';
+      msg.textContent = 'Still loading? Manually scrub YouTube’s timeline slightly, then tap its Play button directly.';
     }, 4500);
   }
 
@@ -458,12 +515,12 @@ function openOverlay(init, startInEdit, source) {
   }
 
   // wiring
-  editBtn.onclick = () => { edit = !edit; mode = null; seek(pos); refresh(); };
+  editBtn.onclick = () => { edit = !edit; mode = 'play'; seek(pos); refresh(); };
   closeBtn.onclick = () => close();
   loadBtn.onclick = () => {
     const p = parseAnyUrl(urlIn.value);
     if (!p) { msg.textContent = 'Not a YouTube URL.'; return; }
-    s.id = p.id; s.start = p.start; s.end = null; mode = null; load();
+    s.id = p.id; s.start = p.start; s.end = null; mode = 'play'; load();
   };
   playBtn.onclick = () => {
     if (!player) return;
@@ -473,35 +530,34 @@ function openOverlay(init, startInEdit, source) {
   range.onchange = () => { dragging = false; seek(+range.value); afterUserSeek(); refresh(); };
   startBtn.onclick = () => enterMode('start');
   endBtn.onclick = () => enterMode('end');
+  playModeBtn.onclick = () => enterMode('play');
   copyBtn.onclick = async () => {
-    copied = false; refresh();
     const link = `[YouTube ${fmt(s.start)}–${fmt(s.end)}](${buildLink(s)})`;
     try { await navigator.clipboard.writeText(link); }
     catch (e) {
       const ta = el('textarea', null, link, document.body);
       ta.select(); document.execCommand('copy'); ta.remove();
     }
-    copied = true;
-    clearTimeout(copiedTimer);
-    copiedTimer = setTimeout(() => { copied = false; refresh(); }, 1500);
-    refresh();
+    close();
   };
   updateBtn.onclick = () => {
     const target = source && source.getTarget ? source.getTarget() : null;
     const href = source && source.href;
     const replacement = href && updateClipUrl(href, s);
-    if (!target || !replacement || !source.replace || !source.replace(target, replacement)) return;
+    const label = target && updateLinkLabel(target.label, parseLink(href), s);
+    if (!target || label == null || !replacement || !source.replace) return;
+    const linkText = replaceSourceLink(target, replacement, label);
+    if (!source.replace(target, linkText)) return;
     source.href = replacement;
-    updated = true;
-    refresh();
+    close();
   };
-  loopBtn.onclick = () => { s.loop = !s.loop; updated = false; refresh(); };
-  muteBtn.onclick = () => { s.mute = !s.mute; updated = false; if (player) (s.mute ? player.mute() : player.unMute()); refresh(); };
+  loopBtn.onclick = () => { s.loop = !s.loop; refresh(); };
+  muteBtn.onclick = () => { s.mute = !s.mute; if (player) (s.mute ? player.mute() : player.unMute()); refresh(); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
 
   function close() {
-    clearInterval(timer); clearTimeout(copiedTimer); clearTimeout(loadWatchdog); clearTimeout(directTapTimer);
+    clearInterval(timer); clearTimeout(loadWatchdog); clearTimeout(directTapTimer);
     document.removeEventListener('keydown', onKey);
     if (player && player.destroy) player.destroy();
     root.remove();
