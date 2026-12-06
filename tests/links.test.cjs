@@ -13,7 +13,7 @@ function loadHelpers() {
   const fetchCalls = [];
   class Plugin {}
   class MarkdownView {}
-  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, MARKDOWN_LINK_DESTINATION, BARE_YOUTUBE_URL };';
+  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, markdownFenceRanges, MARKDOWN_LINK_DESTINATION, MARKDOWN_AUTOLINK, BARE_YOUTUBE_URL };';
   vm.runInNewContext(pluginSource + exposed, {
     module,
     URL,
@@ -30,7 +30,7 @@ function loadHelpers() {
   return { ...module.exports.__testHelpers, fetchCalls };
 }
 
-const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls, MARKDOWN_LINK_DESTINATION, BARE_YOUTUBE_URL } = loadHelpers();
+const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls, markdownFenceRanges, MARKDOWN_LINK_DESTINATION, MARKDOWN_AUTOLINK, BARE_YOUTUBE_URL } = loadHelpers();
 
 function mockEditor(...lines) {
   return { lineCount: () => lines.length, getLine: (line) => lines[line] };
@@ -134,6 +134,26 @@ test('source lookup does not reset the outer Markdown or bare URL scan', () => {
   assert.equal(BARE_YOUTUBE_URL.lastIndex, bareIndex);
   MARKDOWN_LINK_DESTINATION.lastIndex = 0;
   BARE_YOUTUBE_URL.lastIndex = 0;
+});
+
+test('supports angle-bracket autolinks and resolves repeated URLs by source position', () => {
+  const href = 'https://youtu.be/AOdc3yo5lYM';
+  const autolink = findSourceDestination(mockEditor(`<${href}>`), { lineStart: 0, lineEnd: 0 }, href);
+  assert.equal(autolink.kind, 'autolink');
+  assert.equal(convertSourceLink(autolink, withClipMarker(href)), `[${href}](${href}?ytl=1)`);
+
+  const line = `[first](${href}) [second](${href})`;
+  const secondStart = line.indexOf('[second]');
+  const repeated = findSourceDestination(mockEditor(line), {
+    lineStart: 0, lineEnd: 0, position: { line: 0, ch: secondStart },
+  }, href);
+  assert.match(repeated.text, /^\[second\]/);
+});
+
+test('fenced code ranges use half-open line positions through the closing fence and EOF', () => {
+  const lines = ['before', '```md', 'https://youtu.be/AOdc3yo5lYM', '```', 'after', '~~~', 'https://youtu.be/AOdc3yo5lYM'];
+  const ranges = markdownFenceRanges(lines.length, (i) => lines[i]);
+  assert.deepEqual(JSON.parse(JSON.stringify(ranges)), [[1, 4], [5, 7]]);
 });
 
 test('replaces label and URL together while keeping the rest of the Markdown link', () => {

@@ -110,6 +110,7 @@ function updateClipUrl(href, s) {
 }
 
 const MARKDOWN_LINK_DESTINATION = /\[([^\]\n]*)\]\(\s*(<https?:\/\/[^>\n]+>|https?:\/\/[^\s)\n]+)(?:\s+[^)\n]*)?\)/g;
+const MARKDOWN_AUTOLINK = /<(https?:\/\/[^>\n]+)>/g;
 const BARE_YOUTUBE_URL = /https?:\/\/[^\s<>()\[\]]+/g;
 const TIME_RANGE = /\b(?:\d{1,3}:)?\d{1,3}:\d{2}\s*[–—-]\s*(?:\d{1,3}:)?\d{1,3}:\d{2}\b/;
 
@@ -125,6 +126,26 @@ function ignoredSourceRanges(text) {
 
 function overlapsRange(ranges, from, to) {
   return ranges.some(([a, b]) => from < b && to > a);
+}
+
+function markdownFenceRanges(lineCount, getLine) {
+  const ranges = [];
+  let fence = null, fenceStart = 0;
+  for (let lineNo = 1; lineNo <= lineCount; lineNo++) {
+    const text = getLine(lineNo - 1);
+    if (!fence) {
+      const opening = text.match(/^\s{0,3}(`{3,}|~{3,})([^`]*)?$/);
+      if (opening) { fence = { char: opening[1][0], length: opening[1].length }; fenceStart = lineNo - 1; }
+    } else {
+      const closing = text.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
+      if (closing && closing[1][0] === fence.char && closing[1].length >= fence.length) {
+        ranges.push([fenceStart, lineNo]);
+        fence = null;
+      }
+    }
+  }
+  if (fence) ranges.push([fenceStart, lineCount]);
+  return ranges;
 }
 
 function makeLinkLabel(base, s, useTime) {
@@ -157,6 +178,7 @@ function findSourceDestination(editor, source, href) {
   for (let lineNo = start; lineNo <= end; lineNo++) {
     const line = editor.getLine(lineNo);
     const markdownRanges = [];
+    const autolinkRanges = [];
     const ignored = ignoredSourceRanges(line);
     const markdownRegex = new RegExp(MARKDOWN_LINK_DESTINATION.source, 'g');
     let match;
@@ -180,19 +202,39 @@ function findSourceDestination(editor, source, href) {
         urlFrom: ch - match.index, urlTo: ch - match.index + raw.length,
       });
     }
+    const autolinkRegex = new RegExp(MARKDOWN_AUTOLINK.source, 'g');
+    let autolink;
+    while ((autolink = autolinkRegex.exec(line))) {
+      const range = [autolink.index, autolink.index + autolink[0].length];
+      autolinkRanges.push(range);
+      if (overlapsRange(ignored, range[0], range[1]) || overlapsRange(markdownRanges, range[0], range[1]) || canonicalUrl(autolink[1]) !== wanted) continue;
+      matches.push({
+        kind: 'autolink', text: autolink[0], href: autolink[1],
+        from: { line: lineNo, ch: range[0] }, to: { line: lineNo, ch: range[1] },
+      });
+    }
     const bareRegex = new RegExp(BARE_YOUTUBE_URL.source, 'g');
     let bare;
     while ((bare = bareRegex.exec(line))) {
       let raw = bare[0];
       while (/[.,!?;:]$/.test(raw)) raw = raw.slice(0, -1);
       const from = bare.index, to = from + raw.length;
-      if (!raw || overlapsRange(ignored, from, to) || overlapsRange(markdownRanges, from, to) || canonicalUrl(raw) !== wanted) continue;
+      if (!raw || overlapsRange(ignored, from, to) || overlapsRange(markdownRanges, from, to) || overlapsRange(autolinkRanges, from, to) || canonicalUrl(raw) !== wanted) continue;
       matches.push({
         kind: 'bare', text: raw,
         from: { line: lineNo, ch: from }, to: { line: lineNo, ch: to },
       });
     }
   }
+  matches.sort((a, b) => a.from.line - b.from.line || a.from.ch - b.from.ch);
+  if (source.position) {
+    const candidates = matches.filter((target) => target.from.line === source.position.line);
+    const distance = (target) => source.position.ch < target.from.ch ? target.from.ch - source.position.ch
+      : source.position.ch > target.to.ch ? source.position.ch - target.to.ch : 0;
+    candidates.sort((a, b) => distance(a) - distance(b));
+    if (candidates.length && (candidates.length === 1 || distance(candidates[0]) < distance(candidates[1]))) return candidates[0];
+  }
+  if (Number.isInteger(source.occurrence)) return matches[source.occurrence] || null;
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -209,9 +251,9 @@ function replaceSourceLink(target, href, label) {
 
 function convertSourceLink(target, href) {
   if (!target || !href) return null;
-  return target.kind === 'markdown'
-    ? replaceSourceLink(target, href, target.label)
-    : `[${target.text}](${href})`;
+  if (target.kind === 'markdown') return replaceSourceLink(target, href, target.label);
+  if (target.kind === 'autolink') return `[${target.href}](${href})`;
+  return `[${target.text}](${href})`;
 }
 
 function fmt(t) {
@@ -685,32 +727,12 @@ function livePreviewDecorations() {
     ignoreEvent() { return false; }
   }
 
-  function codeFenceRanges(doc) {
+  function build(view, codeRanges) {
     const ranges = [];
-    let fence = null, fenceStart = 0;
-    for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
-      const text = doc.line(lineNo).text;
-      if (!fence) {
-        const opening = text.match(/^\s{0,3}(`{3,}|~{3,})(?:\s.*)?$/);
-        if (opening) { fence = { char: opening[1][0], length: opening[1].length }; fenceStart = lineNo - 1; }
-      } else {
-        const closing = text.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
-        if (closing && closing[1][0] === fence.char && closing[1].length >= fence.length) {
-          ranges.push([fenceStart, lineNo - 1]);
-          fence = null;
-        }
-      }
-    }
-    if (fence) ranges.push([fenceStart, doc.lines - 1]);
-    return ranges;
-  }
-
-  function build(view) {
-    const ranges = [];
-    const codeRanges = codeFenceRanges(view.state.doc);
     for (const { from, to } of view.visibleRanges) {
       const text = view.state.doc.sliceString(from, to);
       const markdownRanges = [];
+      const autolinkRanges = [];
       const ignored = ignoredSourceRanges(text);
       const editor = {
         lineCount: () => view.state.doc.lines,
@@ -729,9 +751,30 @@ function livePreviewDecorations() {
         if (!video) continue;
         const clip = parseLink(href);
         const sourceLine = view.state.doc.lineAt(from + m.index).number - 1;
-        if (!clip && !findSourceDestination(editor, { lineStart: sourceLine, lineEnd: sourceLine }, href)) continue;
+        const docPosition = from + m.index + m[0].length;
+        const sourceDocLine = view.state.doc.lineAt(docPosition);
+        const source = { lineStart: sourceLine, lineEnd: sourceLine, position: { line: sourceLine, ch: docPosition - sourceDocLine.from } };
+        if (!clip && !findSourceDestination(editor, source, href)) continue;
         const widget = clip ? new Thumb(href, clip.id) : new ConvertButton(href);
         ranges.push(Decoration.widget({ widget, side: 1 }).range(from + m.index + m[0].length));
+      }
+      MARKDOWN_AUTOLINK.lastIndex = 0;
+      while ((m = MARKDOWN_AUTOLINK.exec(text))) {
+        const lineNo = view.state.doc.lineAt(from + m.index).number - 1;
+        if (overlapsRange(codeRanges, lineNo, lineNo + 1)) continue;
+        const range = [m.index, m.index + m[0].length];
+        autolinkRanges.push(range);
+        if (overlapsRange(ignored, range[0], range[1]) || overlapsRange(markdownRanges, range[0], range[1])) continue;
+        if (!youtubeUrlInfo(m[1])) continue;
+        const sourceLine = lineNo;
+        const docPosition = from + m.index + m[0].length;
+        const position = view.state.doc.lineAt(docPosition);
+        const target = findSourceDestination(editor, {
+          lineStart: sourceLine, lineEnd: sourceLine,
+          position: { line: sourceLine, ch: docPosition - position.from },
+        }, m[1]);
+        if (!target) continue;
+        ranges.push(Decoration.widget({ widget: new ConvertButton(m[1]), side: 1 }).range(from + m.index + m[0].length));
       }
       BARE_YOUTUBE_URL.lastIndex = 0;
       while ((m = BARE_YOUTUBE_URL.exec(text))) {
@@ -739,10 +782,13 @@ function livePreviewDecorations() {
         if (overlapsRange(codeRanges, lineNo, lineNo + 1)) continue;
         let href = m[0];
         while (/[.,!?;:]$/.test(href)) href = href.slice(0, -1);
-        if (!href || overlapsRange(ignored, m.index, m.index + href.length) || overlapsRange(markdownRanges, m.index, m.index + href.length)) continue;
+        if (!href || overlapsRange(ignored, m.index, m.index + href.length) || overlapsRange(markdownRanges, m.index, m.index + href.length) || overlapsRange(autolinkRanges, m.index, m.index + href.length)) continue;
         if (!youtubeUrlInfo(href)) continue;
         const sourceLine = view.state.doc.lineAt(from + m.index).number - 1;
-        if (!findSourceDestination(editor, { lineStart: sourceLine, lineEnd: sourceLine }, href)) continue;
+        const docPosition = from + m.index + href.length;
+        const sourceDocLine = view.state.doc.lineAt(docPosition);
+        const source = { lineStart: sourceLine, lineEnd: sourceLine, position: { line: sourceLine, ch: docPosition - sourceDocLine.from } };
+        if (!findSourceDestination(editor, source, href)) continue;
         ranges.push(Decoration.widget({ widget: new ConvertButton(href), side: 1 }).range(from + m.index + href.length));
       }
     }
@@ -750,8 +796,16 @@ function livePreviewDecorations() {
   }
 
   return ViewPlugin.fromClass(class {
-    constructor(view) { this.editorView = view; liveEditorViews.add(view); this.decorations = build(view); }
-    update(u) { if (u.docChanged || u.viewportChanged) this.decorations = build(u.view); }
+    constructor(view) {
+      this.editorView = view;
+      liveEditorViews.add(view);
+      this.codeRanges = markdownFenceRanges(view.state.doc.lines, (i) => view.state.doc.line(i + 1).text);
+      this.decorations = build(view, this.codeRanges);
+    }
+    update(u) {
+      if (u.docChanged) this.codeRanges = markdownFenceRanges(u.view.state.doc.lines, (i) => u.view.state.doc.line(i + 1).text);
+      if (u.docChanged || u.viewportChanged) this.decorations = build(u.view, this.codeRanges);
+    }
     destroy() { liveEditorViews.delete(this.editorView); }
   }, { decorations: (v) => v.decorations });
 }
@@ -762,9 +816,9 @@ module.exports = class YouTubeLooper extends Plugin {
   onload() {
     console.log('[youtube-looper] loaded');
     // Reading view: show clip thumbnails and conversion buttons for ordinary URLs.
-    const sourceFor = (path, lineStart, lineEnd, href, cmView) => {
+    const sourceFor = (path, lineStart, lineEnd, href, cmView, position, occurrence) => {
       if (!path || lineStart == null || lineEnd == null) return null;
-      const source = { path, lineStart, lineEnd, href };
+      const source = { path, lineStart, lineEnd, href, position, occurrence };
       const findEditor = () => {
         const leaves = this.app.workspace.getLeavesOfType('markdown')
           .filter((leaf) => leaf.view.file && leaf.view.file.path === path);
@@ -787,22 +841,28 @@ module.exports = class YouTubeLooper extends Plugin {
       const view = [...liveEditorViews].find((candidate) => candidate.dom.contains(element));
       if (!view) return null;
       try {
-        const line = view.state.doc.lineAt(view.posAtDOM(element)).number - 1;
+        const pos = view.posAtDOM(element);
+        const docLine = view.state.doc.lineAt(pos);
+        const line = docLine.number - 1;
         const leaf = this.app.workspace.getLeavesOfType('markdown').find((item) => item.view.editor && item.view.editor.cm === view);
-        return leaf && sourceFor(leaf.view.file.path, line, line, href, view);
+        return leaf && sourceFor(leaf.view.file.path, line, line, href, view, { line, ch: pos - docLine.from });
       } catch (e) { return null; }
     };
 
     this.registerMarkdownPostProcessor((container, context) => {
+      const occurrences = new Map();
       container.querySelectorAll('a').forEach((a) => {
         const href = a.getAttribute('href') || '';
         const video = youtubeUrlInfo(href);
         if (!video) return;
+        const key = canonicalUrl(a.href) || a.href;
+        const occurrence = occurrences.get(key) || 0;
+        occurrences.set(key, occurrence + 1);
         const p = parseLink(href);
         let source = null;
         try {
           const section = context.getSectionInfo(a);
-          if (section) source = sourceFor(context.sourcePath, section.lineStart, section.lineEnd, a.href);
+          if (section) source = sourceFor(context.sourcePath, section.lineStart, section.lineEnd, a.href, null, null, occurrence);
         } catch (e) { /* Rendered link can still be played and copied. */ }
         const target = source && source.getTarget();
         if (source) readingSources.set(a, source);
