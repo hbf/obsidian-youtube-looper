@@ -114,6 +114,8 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
   const frame = document.createElement('iframe');
   frame.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
   frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+  // iOS may require a gesture inside the YouTube frame; let the user tap it immediately.
+  frame.style.pointerEvents = 'auto';
   const u = new URL(HOSTED_PAGE);
   u.searchParams.set('v', videoId);
   if (start > 0) u.searchParams.set('t', String(start));
@@ -351,7 +353,7 @@ function openOverlay(init, startInEdit) {
     const events = {
       onReady: () => {
         console.log('[youtube-looper] player ready');
-        msg.textContent = '';
+        msg.textContent = useHosted() ? 'Tap the YouTube player if it does not start.' : '';
         if (s.mute) player.mute(); else player.unMute();
         player.setPlaybackRate(s.speed);
         duration = player.getDuration() || 0;
