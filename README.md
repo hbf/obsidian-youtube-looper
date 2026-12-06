@@ -22,8 +22,10 @@ Copy `main.js`, `manifest.json`, and `styles.css` into `.obsidian/plugins/youtub
 
 The iOS Obsidian WebView uses a `capacitor://localhost` origin, which YouTube rejects for embedded playback. `docs/player/index.html` is the small static HTTPS page that supplies the required web origin. The plugin loads it only on iOS and talks to it with `postMessage`; it does not send playback data to a server other than the YouTube player.
 
-Publish the repository's `docs/` directory with GitHub Pages, then set `HOSTED_PAGE` in `main.js` to the resulting `/player/` URL. Until that URL is published, iOS playback through this plugin will not work. Desktop uses YouTube's IFrame API directly.
+GitHub Pages serves the `docs/` directory at <https://hbf.github.io/obsidian-youtube-looper/>. Desktop uses YouTube's IFrame API directly.
+
+YouTube playback inside iOS browsers can remain stuck buffering even when the same video plays in the YouTube app. If that happens, scrub the YouTube timeline slightly and tap the player's bottom Play control. The plugin displays this workaround in the player.
 
 ## Development
 
-The plugin is plain JavaScript and has no build step or external Obsidian dependencies. Copy the three plugin files to a test vault to try changes. The hosted page can be tested by serving `docs/` over HTTPS.
+The plugin is plain JavaScript and has no build step or external Obsidian dependencies. Copy the three plugin files to a test vault to try changes. The hosted page is served from `docs/` on GitHub Pages.
