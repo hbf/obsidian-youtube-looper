@@ -46,6 +46,93 @@ function youtubeUrlInfo(href) {
   return { id, href: u.href, hasClip: u.searchParams.get('ytl') === '1' };
 }
 
+function facebookUrlInfo(href) {
+  let u;
+  try { u = new URL(href); } catch (e) { return null; }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  const host = u.hostname.toLowerCase();
+  const isShort = host === 'fb.watch' && /^\/[\w-]+\/?$/.test(u.pathname);
+  const isFacebook = /(^|\.)facebook\.com$/.test(host);
+  if (!isShort && !isFacebook) return null;
+  const path = u.pathname;
+  const supportedPath = /^\/reel\/[\w.-]+\/?$/.test(path)
+    || /^\/(?:[\w.-]+\/)?videos\/[\w.-]+\/?$/.test(path)
+    || (/^\/watch\/?$/.test(path) && !!u.searchParams.get('v'))
+    || (path === '/video.php' && !!u.searchParams.get('v'))
+    || /^\/share\/[rv]\/[^/]+\/?$/.test(path);
+  if (!isShort && !supportedPath) return null;
+  u.protocol = 'https:';
+  return { href: u.href, hasClip: u.searchParams.get('fbl') === '1' };
+}
+
+function cleanFacebookVideoUrl(href) {
+  const u = new URL(href);
+  for (const key of ['fbl', 'fbstart', 'fbend', 'fbloop', 'fbmute']) u.searchParams.delete(key);
+  return u.href;
+}
+
+function parseFacebookClip(href) {
+  const info = facebookUrlInfo(href);
+  if (!info || !info.hasClip) return null;
+  const u = new URL(info.href);
+  const q = u.searchParams;
+  const num = (k) => { const v = parseInt(q.get(k), 10); return v >= 0 ? v : null; };
+  return {
+    provider: 'facebook', id: info.href, href: info.href,
+    start: num('fbstart'), end: num('fbend'), loop: q.get('fbloop') === '1',
+    mute: q.get('fbmute') === '1', speed: 1, title: '',
+  };
+}
+
+function mediaUrlInfo(href) {
+  const youtube = youtubeUrlInfo(href);
+  if (youtube) return { provider: 'youtube', href: youtube.href, hasClip: youtube.hasClip, id: youtube.id };
+  const facebook = facebookUrlInfo(href);
+  if (facebook) return { provider: 'facebook', href: facebook.href, hasClip: facebook.hasClip, id: facebook.href };
+  return null;
+}
+
+function parseMediaLink(href) {
+  const youtube = parseLink(href);
+  if (youtube) return Object.assign({ provider: 'youtube' }, youtube);
+  return parseFacebookClip(href);
+}
+
+function parseAnyMediaUrl(text) {
+  let normalized = String(text || '').trim();
+  if (!/^https?:\/\//i.test(normalized)) normalized = 'https://' + normalized.replace(/^\/\//, '');
+  const youtube = youtubeUrlInfo(normalized);
+  if (youtube) {
+    const t = normalized.match(/[?&](?:t|start)=(\d+)/);
+    return { provider: 'youtube', id: youtube.id, start: t ? parseInt(t[1], 10) : null };
+  }
+  const facebook = facebookUrlInfo(normalized);
+  return facebook ? (parseFacebookClip(normalized) || { provider: 'facebook', id: facebook.href, href: facebook.href, start: null }) : null;
+}
+
+function withMediaClipMarker(href) {
+  const info = mediaUrlInfo(href);
+  if (!info) return null;
+  const u = new URL(href);
+  if (info.provider === 'facebook') u.protocol = 'https:';
+  u.searchParams.set(info.provider === 'youtube' ? 'ytl' : 'fbl', '1');
+  return u.href;
+}
+
+function updateMediaClipUrl(href, s) {
+  if (s.provider !== 'facebook') return updateClipUrl(href, s);
+  const info = facebookUrlInfo(href);
+  if (!info || !parseFacebookClip(href)) return null;
+  const u = new URL(href);
+  for (const key of ['fbstart', 'fbend', 'fbloop', 'fbmute', 'fbl']) u.searchParams.delete(key);
+  if (s.start != null) u.searchParams.set('fbstart', String(Math.floor(s.start)));
+  if (s.end != null) u.searchParams.set('fbend', String(Math.floor(s.end)));
+  if (s.loop) u.searchParams.set('fbloop', '1');
+  if (s.mute) u.searchParams.set('fbmute', '1');
+  u.searchParams.set('fbl', '1');
+  return u.toString();
+}
+
 // Any YouTube URL (shorts, youtu.be, watch, embed) -> state
 function parseAnyUrl(text) {
   let normalized = String(text || '').trim();
@@ -86,6 +173,11 @@ function fetchYouTubeTitle(videoId) {
 }
 
 function buildLink(s) {
+  if (s.provider === 'facebook') {
+    const base = new URL(s.href || s.id);
+    base.searchParams.set('fbl', '1');
+    return updateMediaClipUrl(base.href, s) || base.href;
+  }
   const p = new URLSearchParams();
   if (s.start != null) p.set('t', s.start);
   if (s.end != null) p.set('end', s.end);
@@ -331,7 +423,8 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
     if (e.origin !== HOSTED_ORIGIN || e.source !== frame.contentWindow) return;
     const m = e.data;
     if (!m || m.source !== 'ytl-player') return;
-    if (m.type === 'ready') { ready = true; if (events.onReady) events.onReady(); }
+    if (m.type === 'loaded') send({ cmd: 'configure', url: cleanFacebookVideoUrl(videoUrl), start: start, mute: muted });
+    else if (m.type === 'ready') { ready = true; if (events.onReady) events.onReady(); }
     else if (m.type === 'status') {
       st.time = m.time; st.duration = m.duration;
       if (m.title) st.title = m.title;
@@ -358,6 +451,48 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
   };
 }
 
+function createHostedFacebookPlayer(host, videoUrl, start, muted, events) {
+  const frame = document.createElement('iframe');
+  frame.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; web-share');
+  frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+  frame.style.pointerEvents = 'auto';
+  const u = new URL(HOSTED_PAGE);
+  u.searchParams.set('provider', 'facebook');
+  frame.src = u.href;
+  host.appendChild(frame);
+
+  const st = { time: 0, duration: 0, state: -1 };
+  let ready = false;
+  const send = (d) => frame.contentWindow && frame.contentWindow.postMessage(Object.assign({ source: 'ytl' }, d), HOSTED_ORIGIN);
+  const onMsg = (e) => {
+    if (e.origin !== HOSTED_ORIGIN || e.source !== frame.contentWindow) return;
+    const m = e.data;
+    if (!m || m.source !== 'ytl-player') return;
+    if (m.type === 'loaded') send({ cmd: 'configure', url: cleanFacebookVideoUrl(videoUrl), start: start, mute: muted });
+    else if (m.type === 'ready') { ready = true; if (events.onReady) events.onReady(); }
+    else if (m.type === 'status') {
+      st.time = Number(m.time) || 0; st.duration = Number(m.duration) || 0;
+      if (m.state !== st.state) { st.state = m.state; if (events.onStateChange) events.onStateChange({ data: m.state }); }
+    } else if (m.type === 'error' && events.onError) events.onError({ data: m.code });
+  };
+  window.addEventListener('message', onMsg);
+  const poll = setInterval(() => { if (ready) send({ cmd: 'status' }); }, 100);
+  return {
+    getCurrentTime: () => st.time,
+    getDuration: () => st.duration,
+    getTitle: () => '',
+    getPlayerState: () => st.state,
+    playVideo: () => send({ cmd: 'play' }),
+    pauseVideo: () => send({ cmd: 'pause' }),
+    seekTo: (t) => { st.time = t; send({ cmd: 'seek', time: t }); },
+    setPlaybackRate: () => {},
+    mute: () => send({ cmd: 'mute' }),
+    unMute: () => send({ cmd: 'unmute' }),
+    setInteractive: (enabled) => { frame.style.pointerEvents = enabled ? 'auto' : 'none'; },
+    destroy() { clearInterval(poll); window.removeEventListener('message', onMsg); frame.remove(); },
+  };
+}
+
 /* ---------- fullscreen overlay: viewer + editor ---------- */
 
 let current = null; // { close() }
@@ -365,7 +500,7 @@ let current = null; // { close() }
 function openOverlay(init, startInEdit, source) {
   if (current) current.close();
 
-  const s = Object.assign({ id: null, start: null, end: null, loop: true, mute: false, speed: 1, title: '' }, init);
+  const s = Object.assign({ provider: 'youtube', id: null, href: null, start: null, end: null, loop: true, mute: false, speed: 1, title: '' }, init);
   let edit = !!startInEdit;
   let mode = 'play';          // 'start' | 'end' | 'play' (edit mode)
   let player = null, timer = null;
@@ -389,7 +524,7 @@ function openOverlay(init, startInEdit, source) {
   // url row (only when no video loaded yet)
   const urlRow = el('div', 'ytl-row', null, root);
   const urlIn = el('input', 'ytl-input', null, urlRow);
-  urlIn.placeholder = 'Paste a YouTube URL';
+  urlIn.placeholder = 'Paste a YouTube or Facebook video URL';
   const loadBtn = el('button', 'ytl-btn', 'Load', urlRow);
 
   const stage = el('div', 'ytl-stage', null, root);
@@ -468,11 +603,12 @@ function openOverlay(init, startInEdit, source) {
     titleInput.checked = useTitle; timeInput.checked = useTime;
     loopInput.checked = s.loop; muteInput.checked = s.mute;
     titleInput.disabled = !s.title;
-    titleInput.title = s.title ? 'Use the YouTube video title as the link text.' : 'The YouTube title is not available yet.';
+    titleInput.title = s.title ? 'Use the video title as the link text.' : (s.provider === 'facebook' ? 'Facebook does not provide a title through this player.' : 'The YouTube title is not available yet.');
     copyBtn.disabled = !valid() || (useTitle && !s.title);
     updateBtn.disabled = !valid() || !sourceTarget || (useTitle && !s.title);
     updateBtn.title = sourceTarget ? 'Update the source Markdown link and close the player.' : 'Update is available when this player was opened from a Markdown link.';
     copyBtn.title = useTitle && !s.title ? 'The video title is not available yet.' : '';
+    speedRow.style.display = s.provider === 'facebook' ? 'none' : '';
     speedBtns.forEach((b, i) => b.classList.toggle('ytl-on', RATES[i] === s.speed));
   }
 
@@ -530,7 +666,8 @@ function openOverlay(init, startInEdit, source) {
     };
     el('span', null, ' ', msg);
     const a = el('a', null, 'Open on YouTube', msg);
-    a.href = `https://youtu.be/${s.id}` + (s.start ? `?t=${s.start}` : '');
+    a.href = s.provider === 'facebook' ? cleanFacebookVideoUrl(s.id) : `https://youtu.be/${s.id}` + (s.start ? `?t=${s.start}` : '');
+    a.textContent = s.provider === 'facebook' ? 'Open on Facebook' : 'Open on YouTube';
     a.target = '_blank';
     a.rel = 'noopener';
   }
@@ -545,9 +682,15 @@ function openOverlay(init, startInEdit, source) {
       const length = player.getDuration();
       console.log('[youtube-looper] load timeout', 'state', state, 'time', time, 'duration', length);
       setPlayerInteractive(true);
-      showError(state === 3
-        ? 'YouTube is buffering. Manually scrub its timeline slightly, then tap its Play button directly. Or open the video in YouTube.'
-        : 'YouTube did not start (player state ' + state + '). Tap YouTube’s Play button directly or retry.');
+      if (s.provider === 'facebook') {
+        showError(state === 3
+          ? 'Facebook is still buffering. Retry, or open the video on Facebook.'
+          : 'Facebook did not start. Tap the player controls directly, retry, or open the video on Facebook.');
+      } else {
+        showError(state === 3
+          ? 'YouTube is buffering. Manually scrub its timeline slightly, then tap its Play button directly. Or open the video in YouTube.'
+          : 'YouTube did not start (player state ' + state + '). Tap YouTube’s Play button directly or retry.');
+      }
     }, 18000);
   }
 
@@ -574,7 +717,7 @@ function openOverlay(init, startInEdit, source) {
   async function load() {
     if (!s.id) { refresh(); return; }
     const titleVideoId = s.id;
-    if (!useHosted()) fetchYouTubeTitle(titleVideoId).then((title) => {
+    if (s.provider === 'youtube' && !useHosted()) fetchYouTubeTitle(titleVideoId).then((title) => {
       if (s.id === titleVideoId && title) { s.title = title; refresh(); }
     }).catch(() => { /* Title is optional; playback can continue without it. */ });
     clearTimeout(loadWatchdog);
@@ -587,11 +730,19 @@ function openOverlay(init, startInEdit, source) {
         console.log('[youtube-looper] player ready');
         msg.textContent = useHosted() ? 'If it stays loading, manually scrub YouTube’s timeline, then tap Play directly.' : '';
         if (s.mute) player.mute(); else player.unMute();
-        player.setPlaybackRate(s.speed);
-        duration = player.getDuration() || 0;
-        player.playVideo();
-        watchLoading();
-        offerDirectTap();
+        if (s.provider === 'youtube') {
+          player.setPlaybackRate(s.speed);
+          duration = player.getDuration() || 0;
+          player.playVideo();
+        } else {
+          duration = player.getDuration() || 0;
+          msg.textContent = 'Tap Play below or use the Facebook player controls. Only public videos can be embedded.';
+          setPlayerInteractive(true);
+        }
+        if (s.provider === 'youtube') {
+          watchLoading();
+          offerDirectTap();
+        }
       },
       onStateChange: (e) => {
         console.log('[youtube-looper] player state', e.data);
@@ -600,15 +751,17 @@ function openOverlay(init, startInEdit, source) {
           clearTimeout(loadWatchdog);
           clearTimeout(directTapTimer);
           msg.textContent = '';
-          setPlayerInteractive(false);
-          player.setPlaybackRate(s.speed);
-        } else if (e.data === 3 || e.data === -1 || e.data === 5) {
+          if (s.provider === 'youtube') setPlayerInteractive(false);
+          if (s.provider === 'youtube') player.setPlaybackRate(s.speed);
+        } else if (e.data === 3 || (s.provider === 'youtube' && (e.data === -1 || e.data === 5))) {
           watchLoading();
-          offerDirectTap();
+          if (s.provider === 'youtube') offerDirectTap();
         }
         if (e.data === 0 && s.loop) { seek(s.start || 0); player.playVideo(); }
       },
-      onError: (e) => showError(ERRORS[e.data] || ('YouTube error ' + e.data + '.')),
+      onError: (e) => showError(s.provider === 'facebook'
+        ? ({ 'bad-facebook-url': 'This Facebook video URL is not supported.', 'sdk-load': 'Could not load Facebook’s player. Check the connection and retry.', 'sdk-timeout': 'Facebook’s player SDK did not respond. Retry or open the video on Facebook.', 'sdk-init': 'Facebook could not initialize the player. Retry or open the video on Facebook.', 'player-timeout': 'Facebook did not create a player. Check that the video is public, then retry or open it on Facebook.', 'embed-error': 'Facebook could not embed this video. It may be private or unavailable.', 'player-control': 'Facebook did not accept a playback command. Use the player controls directly.' }[e.data] || ('Facebook player error ' + e.data + '.'))
+        : (ERRORS[e.data] || ('YouTube error ' + e.data + '.'))),
       onAutoplayBlocked: () => {
         console.log('[youtube-looper] autoplay blocked');
         clearTimeout(loadWatchdog);
@@ -617,7 +770,9 @@ function openOverlay(init, startInEdit, source) {
         msg.textContent = 'Autoplay was blocked. Use YouTube’s Play control.';
       },
     };
-    if (useHosted()) {
+    if (s.provider === 'facebook') {
+      player = createHostedFacebookPlayer(stage, s.id, s.start || 0, s.mute, events);
+    } else if (useHosted()) {
       player = createHostedPlayer(stage, s.id, s.start || 0, s.speed, s.mute, events);
     } else {
       try {
@@ -633,7 +788,7 @@ function openOverlay(init, startInEdit, source) {
         return;
       }
     }
-    watchLoading();
+    if (s.provider === 'youtube') watchLoading();
     refresh();
   }
 
@@ -641,9 +796,9 @@ function openOverlay(init, startInEdit, source) {
   editBtn.onclick = () => { edit = !edit; mode = 'play'; seek(pos); refresh(); };
   closeBtn.onclick = () => close();
   loadBtn.onclick = () => {
-    const p = parseAnyUrl(urlIn.value);
-    if (!p) { msg.textContent = 'Not a YouTube URL.'; return; }
-    s.id = p.id; s.start = p.start; s.end = null; s.title = ''; mode = 'play'; load();
+    const p = parseAnyMediaUrl(urlIn.value);
+    if (!p) { msg.textContent = 'Not a supported YouTube or Facebook video URL.'; return; }
+    Object.assign(s, p, { end: p.end ?? null, title: p.title || '' }); mode = 'play'; load();
   };
   playBtn.onclick = () => {
     if (!player) return;
@@ -655,7 +810,8 @@ function openOverlay(init, startInEdit, source) {
   endBtn.onclick = () => enterMode('end');
   playModeBtn.onclick = () => enterMode('play');
   copyBtn.onclick = async () => {
-    const label = markdownLabel('', s, s.title, useTitle, useTime, 'YouTube');
+    const providerName = s.provider === 'facebook' ? 'Facebook' : 'YouTube';
+    const label = markdownLabel('', s, s.title, useTitle, useTime, providerName);
     const link = `[${label}](${buildLink(s)})`;
     try { await navigator.clipboard.writeText(link); }
     catch (e) {
@@ -667,7 +823,7 @@ function openOverlay(init, startInEdit, source) {
   updateBtn.onclick = () => {
     const target = source && source.getTarget ? source.getTarget() : null;
     const href = source && source.href;
-    const replacement = href && updateClipUrl(href, s);
+    const replacement = href && updateMediaClipUrl(href, s);
     const label = target && markdownLabel(target.label, s, s.title, useTitle, useTime, target.label);
     if (!target || !replacement || !source.replace) return;
     const linkText = replaceSourceLink(target, replacement, label);
@@ -713,14 +869,25 @@ function livePreviewDecorations() {
     ignoreEvent() { return false; }
   }
 
+  class FacebookBadge extends WidgetType {
+    constructor(href) { super(); this.href = href; }
+    eq(other) { return other.href === this.href; }
+    toDOM() {
+      const badge = el('span', 'ytl-facebook-badge', '▶ Facebook clip');
+      badge.setAttribute('data-ytl-href', this.href);
+      return badge;
+    }
+    ignoreEvent() { return false; }
+  }
+
   class ConvertButton extends WidgetType {
     constructor(href) { super(); this.href = href; }
     eq(other) { return other.href === this.href; }
     toDOM() {
       const button = el('button', 'ytl-convert-btn', '+');
       button.type = 'button';
-      button.title = 'Convert to a YouTube Looper link';
-      button.setAttribute('aria-label', 'Convert to a YouTube Looper link');
+      button.title = 'Convert to a video clip link';
+      button.setAttribute('aria-label', 'Convert to a video clip link');
       button.setAttribute('data-ytl-convert-href', this.href);
       return button;
     }
@@ -747,15 +914,15 @@ function livePreviewDecorations() {
         if (overlapsRange(ignored, m.index, m.index + m[0].length)) continue;
         const captured = m[2];
         const href = captured.startsWith('<') && captured.endsWith('>') ? captured.slice(1, -1) : captured;
-        const video = youtubeUrlInfo(href);
+        const video = mediaUrlInfo(href);
         if (!video) continue;
-        const clip = parseLink(href);
+        const clip = parseMediaLink(href);
         const sourceLine = view.state.doc.lineAt(from + m.index).number - 1;
         const docPosition = from + m.index + m[0].length;
         const sourceDocLine = view.state.doc.lineAt(docPosition);
         const source = { lineStart: sourceLine, lineEnd: sourceLine, position: { line: sourceLine, ch: docPosition - sourceDocLine.from } };
         if (!clip && !findSourceDestination(editor, source, href)) continue;
-        const widget = clip ? new Thumb(href, clip.id) : new ConvertButton(href);
+        const widget = clip ? (clip.provider === 'facebook' ? new FacebookBadge(href) : new Thumb(href, clip.id)) : new ConvertButton(href);
         ranges.push(Decoration.widget({ widget, side: 1 }).range(from + m.index + m[0].length));
       }
       MARKDOWN_AUTOLINK.lastIndex = 0;
@@ -765,7 +932,8 @@ function livePreviewDecorations() {
         const range = [m.index, m.index + m[0].length];
         autolinkRanges.push(range);
         if (overlapsRange(ignored, range[0], range[1]) || overlapsRange(markdownRanges, range[0], range[1])) continue;
-        if (!youtubeUrlInfo(m[1])) continue;
+        const video = mediaUrlInfo(m[1]);
+        if (!video) continue;
         const sourceLine = lineNo;
         const docPosition = from + m.index + m[0].length;
         const position = view.state.doc.lineAt(docPosition);
@@ -773,8 +941,8 @@ function livePreviewDecorations() {
           lineStart: sourceLine, lineEnd: sourceLine,
           position: { line: sourceLine, ch: docPosition - position.from },
         }, m[1]);
-        if (!target) continue;
-        ranges.push(Decoration.widget({ widget: new ConvertButton(m[1]), side: 1 }).range(from + m.index + m[0].length));
+        if (video.hasClip) ranges.push(Decoration.widget({ widget: video.provider === 'facebook' ? new FacebookBadge(m[1]) : new Thumb(m[1], video.id), side: 1 }).range(from + m.index + m[0].length));
+        else if (target) ranges.push(Decoration.widget({ widget: new ConvertButton(m[1]), side: 1 }).range(from + m.index + m[0].length));
       }
       BARE_YOUTUBE_URL.lastIndex = 0;
       while ((m = BARE_YOUTUBE_URL.exec(text))) {
@@ -783,7 +951,7 @@ function livePreviewDecorations() {
         let href = m[0];
         while (/[.,!?;:]$/.test(href)) href = href.slice(0, -1);
         if (!href || overlapsRange(ignored, m.index, m.index + href.length) || overlapsRange(markdownRanges, m.index, m.index + href.length) || overlapsRange(autolinkRanges, m.index, m.index + href.length)) continue;
-        if (!youtubeUrlInfo(href)) continue;
+        if (!mediaUrlInfo(href)) continue;
         const sourceLine = view.state.doc.lineAt(from + m.index).number - 1;
         const docPosition = from + m.index + href.length;
         const sourceDocLine = view.state.doc.lineAt(docPosition);
@@ -815,7 +983,7 @@ function livePreviewDecorations() {
 module.exports = class YouTubeLooper extends Plugin {
   onload() {
     console.log('[youtube-looper] loaded');
-    // Reading view: show clip thumbnails and conversion buttons for ordinary URLs.
+    // Reading view: show clip previews and conversion buttons for ordinary video URLs.
     const sourceFor = (path, lineStart, lineEnd, href, cmView, position, occurrence) => {
       if (!path || lineStart == null || lineEnd == null) return null;
       const source = { path, lineStart, lineEnd, href, position, occurrence };
@@ -853,12 +1021,12 @@ module.exports = class YouTubeLooper extends Plugin {
       const occurrences = new Map();
       container.querySelectorAll('a').forEach((a) => {
         const href = a.getAttribute('href') || '';
-        const video = youtubeUrlInfo(href);
+        const video = mediaUrlInfo(href);
         if (!video) return;
         const key = canonicalUrl(a.href) || a.href;
         const occurrence = occurrences.get(key) || 0;
         occurrences.set(key, occurrence + 1);
-        const p = parseLink(href);
+        const p = parseMediaLink(href);
         let source = null;
         try {
           const section = context.getSectionInfo(a);
@@ -869,10 +1037,14 @@ module.exports = class YouTubeLooper extends Plugin {
         if (p && (!target || target.kind === 'markdown')) {
           if (a.classList.contains('ytl-link')) return;
           a.classList.add('ytl-link');
-          const thumb = el('span', 'ytl-thumb');
-          const img = el('img', null, null, thumb);
-          img.loading = 'lazy';
-          img.src = `https://i.ytimg.com/vi/${p.id}/hqdefault.jpg`;
+          const thumb = p.provider === 'facebook'
+            ? el('span', 'ytl-facebook-badge', '▶ Facebook clip')
+            : el('span', 'ytl-thumb');
+          if (p.provider !== 'facebook') {
+            const img = el('img', null, null, thumb);
+            img.loading = 'lazy';
+            img.src = `https://i.ytimg.com/vi/${p.id}/hqdefault.jpg`;
+          }
           a.prepend(thumb);
           if (source) readingSources.set(thumb, source);
           return;
@@ -880,18 +1052,18 @@ module.exports = class YouTubeLooper extends Plugin {
         if (!target || a.nextElementSibling?.classList.contains('ytl-convert-btn')) return;
         const button = el('button', 'ytl-convert-btn', '+');
         button.type = 'button';
-        button.title = 'Convert to a YouTube Looper link';
-        button.setAttribute('aria-label', 'Convert to a YouTube Looper link');
+        button.title = 'Convert to a video clip link';
+        button.setAttribute('aria-label', 'Convert to a video clip link');
         button.setAttribute('data-ytl-convert-href', a.href);
         readingSources.set(button, source);
         a.after(button);
       });
     });
 
-    // Live Preview: thumbnails and conversion buttons in CodeMirror 6.
+    // Live Preview: clip previews and conversion buttons in CodeMirror 6.
     this.registerEditorExtension(livePreviewDecorations());
 
-    // Convert plain/unmarked YouTube URLs, or open an existing Markdown clip link.
+    // Convert plain/unmarked video URLs, or open an existing clip link.
     this.registerDomEvent(document, 'click', (e) => {
       const convert = e.target.closest && e.target.closest('[data-ytl-convert-href]');
       if (convert) {
@@ -899,14 +1071,14 @@ module.exports = class YouTubeLooper extends Plugin {
         const href = convert.getAttribute('data-ytl-convert-href');
         const source = readingSources.get(convert) || sourceAtElement(convert, href);
         const target = source && source.getTarget();
-        const replacement = withClipMarker(href);
+        const replacement = withMediaClipMarker(href);
         const linkText = convertSourceLink(target, replacement);
         if (target && linkText && source.replace(target, linkText)) return;
       }
 
       const a = e.target.closest && e.target.closest('a, [data-ytl-href]');
       const href = a && (a.getAttribute('href') || a.getAttribute('data-ytl-href') || '');
-      const p = href && parseLink(href);
+      const p = href && parseMediaLink(href);
       if (!p) return;
       const source = readingSources.get(a) || sourceAtElement(a, href);
       const target = source && source.getTarget();
@@ -917,7 +1089,7 @@ module.exports = class YouTubeLooper extends Plugin {
 
     this.addCommand({
       id: 'new-from-url',
-      name: 'New clip from YouTube URL',
+      name: 'New clip from video URL',
       callback: () => openOverlay({}, true),
     });
   }

@@ -13,7 +13,7 @@ function loadHelpers() {
   const fetchCalls = [];
   class Plugin {}
   class MarkdownView {}
-  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, markdownFenceRanges, MARKDOWN_LINK_DESTINATION, MARKDOWN_AUTOLINK, BARE_YOUTUBE_URL };';
+  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, markdownFenceRanges, facebookUrlInfo, cleanFacebookVideoUrl, parseFacebookClip, parseMediaLink, parseAnyMediaUrl, withMediaClipMarker, updateMediaClipUrl, mediaUrlInfo, MARKDOWN_LINK_DESTINATION, MARKDOWN_AUTOLINK, BARE_YOUTUBE_URL };';
   vm.runInNewContext(pluginSource + exposed, {
     module,
     URL,
@@ -30,7 +30,7 @@ function loadHelpers() {
   return { ...module.exports.__testHelpers, fetchCalls };
 }
 
-const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls, markdownFenceRanges, MARKDOWN_LINK_DESTINATION, MARKDOWN_AUTOLINK, BARE_YOUTUBE_URL } = loadHelpers();
+const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls, markdownFenceRanges, facebookUrlInfo, cleanFacebookVideoUrl, parseFacebookClip, parseMediaLink, parseAnyMediaUrl, withMediaClipMarker, updateMediaClipUrl, mediaUrlInfo, MARKDOWN_LINK_DESTINATION, MARKDOWN_AUTOLINK, BARE_YOUTUBE_URL } = loadHelpers();
 
 function mockEditor(...lines) {
   return { lineCount: () => lines.length, getLine: (line) => lines[line] };
@@ -148,6 +148,42 @@ test('supports angle-bracket autolinks and resolves repeated URLs by source posi
     lineStart: 0, lineEnd: 0, position: { line: 0, ch: secondStart },
   }, href);
   assert.match(repeated.text, /^\[second\]/);
+});
+
+
+test('recognizes Facebook Reels and fb.watch links but only previews marked clips', () => {
+  const original = 'https://fb.watch/LkPA87E_D4/';
+  assert.equal(facebookUrlInfo(original).hasClip, false);
+  assert.equal(parseMediaLink(original), null);
+  assert.equal(mediaUrlInfo('https://www.facebook.com/reel/123456789012345/').provider, 'facebook');
+  assert.equal(mediaUrlInfo('https://www.facebook.com/watch/?v=12345').provider, 'facebook');
+  assert.equal(facebookUrlInfo('https://notfacebook.com/reel/123'), null);
+  assert.equal(facebookUrlInfo('https://www.facebook.com/profile.php?id=123'), null);
+
+  const marked = withMediaClipMarker(original);
+  assert.equal(new URL(marked).searchParams.get('fbl'), '1');
+  assert.equal(parseMediaLink(marked).provider, 'facebook');
+  assert.equal(parseAnyMediaUrl(original).id, original);
+
+  const target = findSourceDestination(mockEditor(`[reel](${original})`), { lineStart: 0, lineEnd: 0 }, original);
+  const converted = convertSourceLink(target, marked);
+  assert.equal(converted, `[reel](${marked})`);
+});
+
+test('Facebook clip parameters preserve unrelated URL parameters and update times', () => {
+  const href = 'https://fb.watch/LkPA87E_D4/?mibextid=abc&fbl=1&fbstart=1&fbend=2';
+  const updated = new URL(updateMediaClipUrl(href, {
+    provider: 'facebook', id: 'https://fb.watch/LkPA87E_D4/?mibextid=abc&fbl=1',
+    start: 140, end: 155, loop: true, mute: false,
+  }));
+  assert.equal(updated.searchParams.get('mibextid'), 'abc');
+  assert.equal(updated.searchParams.get('fbl'), '1');
+  assert.equal(updated.searchParams.get('fbstart'), '140');
+  assert.equal(updated.searchParams.get('fbend'), '155');
+  assert.equal(updated.searchParams.get('fbloop'), '1');
+  assert.equal(updated.searchParams.has('fbmute'), false);
+  assert.equal(parseFacebookClip(updated.href).start, 140);
+  assert.equal(cleanFacebookVideoUrl(updated.href), 'https://fb.watch/LkPA87E_D4/?mibextid=abc');
 });
 
 test('fenced code ranges use half-open line positions through the closing fence and EOF', () => {

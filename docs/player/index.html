@@ -3,20 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<!-- Obsidian iOS has a capacitor:// origin; YouTube needs a real https referrer. -->
 <meta name="referrer" content="strict-origin-when-cross-origin">
-<title>YouTube Looper player</title>
+<title>Video Looper player</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  #player { position: fixed; inset: 0; width: 100%; height: 100%; }
+  html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  #player, #facebook-root { position: fixed; inset: 0; width: 100%; height: 100%; }
+  #facebook-root { display: none; align-items: center; justify-content: center; }
+  #facebook-player { width: 100%; max-height: 100%; }
+  #facebook-player iframe { max-width: 100%; }
 </style>
 </head>
 <body>
 <div id="player"></div>
+<div id="facebook-root"><div id="facebook-player" class="fb-video" data-allowfullscreen="true" data-show-text="false"></div></div>
 <script>
 (function () {
   'use strict';
   var q = new URLSearchParams(location.search);
+  var provider = q.get('provider') || 'youtube';
   var id = q.get('v') || '';
   var start = Math.max(0, Math.floor(Number(q.get('t')) || 0));
   var rate = Number(q.get('rate')) || 1;
@@ -32,6 +36,128 @@
     var m = { source: 'ytl-player', type: type };
     for (var k in data) m[k] = data[k];
     window.parent.postMessage(m, '*');
+  }
+
+  if (provider === 'facebook') {
+    var facebookConfigured = false;
+    function initializeFacebook(videoUrl, start, mute) {
+      var parsed;
+      try { parsed = new URL(videoUrl); } catch (e) { parsed = null; }
+      var host = parsed && parsed.hostname.toLowerCase();
+      var isShort = host === 'fb.watch' && /^\/[\w-]+\/?$/.test(parsed.pathname);
+      var isFacebook = host && /(^|\.)facebook\.com$/.test(host);
+      var validPath = parsed && (/^\/reel\/[\w.-]+\/?$/.test(parsed.pathname)
+        || /^\/(?:[\w.-]+\/)?videos\/[\w.-]+\/?$/.test(parsed.pathname)
+        || (/^\/watch\/?$/.test(parsed.pathname) && parsed.searchParams.has('v'))
+        || (parsed.pathname === '/video.php' && parsed.searchParams.has('v'))
+        || /^\/share\/[rv]\/[^/]+\/?$/.test(parsed.pathname));
+      if (!parsed || parsed.protocol !== 'https:' || (!isShort && !(isFacebook && validPath))) {
+        send('error', { code: 'bad-facebook-url' });
+        return;
+      }
+
+      document.getElementById('player').style.display = 'none';
+      var fbRoot = document.getElementById('facebook-root');
+      fbRoot.style.display = 'flex';
+      var mount = document.getElementById('facebook-player');
+      mount.setAttribute('data-href', parsed.href);
+      mount.setAttribute('data-width', String(Math.max(220, Math.floor(document.documentElement.clientWidth))));
+      mount.setAttribute('data-autoplay', 'false');
+      var fbState = -1;
+      var readySent = false;
+
+      function facebookStatus() {
+        if (!player || !player.getCurrentPosition) return;
+        var duration = Number(player.getDuration()) || 0;
+        var time = Number(player.getCurrentPosition()) || 0;
+        send('status', { time: time, duration: duration, title: '', state: fbState });
+      }
+
+      function subscribe(eventName, state) {
+        try {
+          player.subscribe(eventName, function () {
+            if (eventName === 'error') {
+              send('error', { code: 'embed-error' });
+              return;
+            }
+            fbState = state;
+            facebookStatus();
+          });
+        } catch (e) {}
+      }
+
+      window.fbAsyncInit = function () {
+        try {
+          if (window.FB.Event && window.FB.Event.subscribe) {
+            window.FB.Event.subscribe('xfbml.ready', function (message) {
+              if (!message || message.type !== 'video' || (message.id && message.id !== 'facebook-player')) return;
+              player = message.instance;
+              if (!player || readySent) return;
+              readySent = true;
+              subscribe('startedPlaying', 1);
+              subscribe('paused', 2);
+              subscribe('finishedPlaying', 0);
+              subscribe('startedBuffering', 3);
+              subscribe('finishedBuffering', 1);
+              subscribe('error', -1);
+              if (start > 0) {
+                try { player.seek(start); } catch (e) {}
+              }
+              if (mute) { try { player.mute(); } catch (e) {} }
+              playerReady = true;
+              clearTimeout(playerTimer);
+              send('ready', {});
+              facebookStatus();
+              setInterval(facebookStatus, 250);
+            });
+          }
+          var initOptions = { xfbml: true, version: 'v27.0' };
+          var appId = q.get('appId');
+          if (appId) initOptions.appId = appId;
+          window.FB.init(initOptions);
+          if (window.FB.XFBML && window.FB.XFBML.parse) window.FB.XFBML.parse(fbRoot);
+        } catch (e) {
+          send('error', { code: 'sdk-init' });
+        }
+      };
+
+      window.addEventListener('message', function (e) {
+        if (e.source !== window.parent || !player) return;
+        var d = e.data;
+        if (!d || d.source !== 'ytl') return;
+        try {
+          if (d.cmd === 'play') player.play();
+          else if (d.cmd === 'pause') player.pause();
+          else if (d.cmd === 'mute') player.mute();
+          else if (d.cmd === 'unmute') player.unmute();
+          else if (d.cmd === 'seek' && typeof d.time === 'number') player.seek(d.time);
+          else if (d.cmd === 'status') facebookStatus();
+        } catch (e) { send('error', { code: 'player-control' }); }
+      });
+
+      var fbScript = document.createElement('script');
+      fbScript.src = 'https://connect.facebook.net/en_US/sdk.js';
+      fbScript.async = true;
+      fbScript.defer = true;
+      fbScript.onerror = function () { clearTimeout(apiTimer); send('error', { code: 'sdk-load' }); };
+      apiTimer = setTimeout(function () {
+        if (!window.FB) send('error', { code: 'sdk-timeout' });
+      }, 15000);
+      playerTimer = setTimeout(function () {
+        if (!playerReady) send('error', { code: 'player-timeout' });
+      }, 30000);
+      document.head.appendChild(fbScript);
+    }
+
+    window.addEventListener('message', function (e) {
+      if (e.source !== window.parent) return;
+      var d = e.data;
+      if (!d || d.source !== 'ytl' || d.cmd !== 'configure' || facebookConfigured) return;
+      facebookConfigured = true;
+      initializeFacebook(d.url, Math.max(0, Math.floor(Number(d.start) || 0)), d.mute === true);
+    });
+    send('loaded', {});
+    return;
   }
 
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) {
