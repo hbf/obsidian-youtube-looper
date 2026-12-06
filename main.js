@@ -349,6 +349,7 @@ function openOverlay(init, startInEdit) {
       },
       onError: (e) => showError(ERRORS[e.data] || ('YouTube error ' + e.data + '.')),
       onAutoplayBlocked: () => {
+        console.log('[youtube-looper] autoplay blocked');
         clearTimeout(loadWatchdog);
         setPlayerInteractive(true);
         msg.textContent = 'Autoplay was blocked. Tap the YouTube player to start.';
