@@ -1,0 +1,9 @@
+{
+  "id": "youtube-looper",
+  "name": "YouTube Looper",
+  "version": "0.0.1",
+  "minAppVersion": "1.4.0",
+  "description": "Play YouTube clips (start, end, loop, mute, speed) fullscreen from a link, and edit those links.",
+  "author": "Kaspar Fischer",
+  "isDesktopOnly": false
+}

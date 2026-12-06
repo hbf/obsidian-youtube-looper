@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Obsidian iOS has a capacitor:// origin; YouTube needs a real https referrer. -->
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>YouTube Looper player</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #player { position: fixed; inset: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="player"></div>
+<script>
+(function () {
+  'use strict';
+  var q = new URLSearchParams(location.search);
+  var id = q.get('v') || '';
+  var start = Math.max(0, Math.floor(Number(q.get('t')) || 0));
+  var rate = Number(q.get('rate')) || 1;
+  var mute = q.get('mute') === '1';
+  var player = null;
+
+  function send(type, data) {
+    if (window.parent === window) return;
+    var m = { source: 'ytl-player', type: type };
+    for (var k in data) m[k] = data[k];
+    window.parent.postMessage(m, '*');
+  }
+
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) {
+    send('error', { code: 'bad-id' });
+    document.body.textContent = 'No video.';
+    return;
+  }
+
+  function status() {
+    if (!player || !player.getCurrentTime) return;
+    send('status', {
+      time: player.getCurrentTime() || 0,
+      duration: player.getDuration() || 0,
+      state: player.getPlayerState(),
+      rate: player.getPlaybackRate ? player.getPlaybackRate() : 1,
+    });
+  }
+
+  window.onYouTubeIframeAPIReady = function () {
+    player = new YT.Player('player', {
+      videoId: id, width: '100%', height: '100%',
+      playerVars: { controls: 0, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
+                    fs: 0, iv_load_policy: 3, autoplay: 1, start: start },
+      events: {
+        onReady: function () {
+          if (mute) player.mute();
+          if (rate !== 1) player.setPlaybackRate(rate);
+          player.playVideo();
+          send('ready', {});
+          status();
+          setInterval(status, 250);
+        },
+        onStateChange: status,
+        onError: function (e) { send('error', { code: e.data }); },
+      },
+    });
+  };
+
+  window.addEventListener('message', function (e) {
+    if (e.source !== window.parent || !player || !player.seekTo) return;
+    var d = e.data;
+    if (!d || d.source !== 'ytl') return;
+    if (d.cmd === 'play') player.playVideo();
+    else if (d.cmd === 'pause') player.pauseVideo();
+    else if (d.cmd === 'mute') player.mute();
+    else if (d.cmd === 'unmute') player.unMute();
+    else if (d.cmd === 'seek' && typeof d.time === 'number') player.seekTo(d.time, true);
+    else if (d.cmd === 'rate' && typeof d.rate === 'number') player.setPlaybackRate(d.rate);
+    else if (d.cmd === 'status') status();
+  });
+
+  var tag = document.createElement('script');
+  tag.src = 'https://www.youtube.com/iframe_api';
+  document.head.appendChild(tag);
+})();
+</script>
+</body>
+</html>
