@@ -54,14 +54,13 @@
     player = new YT.Player('player', {
       videoId: id, width: '100%', height: '100%',
       playerVars: { controls: 1, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
-                    fs: 0, iv_load_policy: 3, autoplay: 1, start: start },
+                    fs: 0, iv_load_policy: 3, autoplay: 0, start: start },
       events: {
         onReady: function () {
           playerReady = true;
           clearTimeout(playerTimer);
           if (mute) player.mute();
           if (rate !== 1) player.setPlaybackRate(rate);
-          player.playVideo();
           send('ready', {});
           status();
           setInterval(status, 250);

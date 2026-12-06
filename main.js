@@ -168,6 +168,7 @@ function openOverlay(init, startInEdit) {
   let copied = false, copiedTimer = null;
   let duration = 0, pos = 0, holdUntil = 0, dragging = false;
   let loadWatchdog = null;
+  let directTapTimer = null;
 
   // Links are often opened from an Obsidian editor with its soft keyboard active.
   const focused = document.activeElement;
@@ -288,6 +289,7 @@ function openOverlay(init, startInEdit) {
   function showError(text) {
     console.log('[youtube-looper] player error:', text);
     clearTimeout(loadWatchdog);
+    clearTimeout(directTapTimer);
     msg.replaceChildren();
     el('span', null, text, msg);
     el('br', null, null, msg);
@@ -319,6 +321,17 @@ function openOverlay(init, startInEdit) {
     }, 18000);
   }
 
+  function offerDirectTap() {
+    clearTimeout(directTapTimer);
+    directTapTimer = setTimeout(() => {
+      if (!player) return;
+      const state = player.getPlayerState();
+      if (state === 1 || state === 2 || state === 0) return;
+      setPlayerInteractive(true);
+      msg.textContent = 'Still loading? Tap the YouTube player to start.';
+    }, 4500);
+  }
+
   function setPlayerInteractive(enabled) {
     if (!player) return;
     if (player.setInteractive) player.setInteractive(enabled);
@@ -331,6 +344,7 @@ function openOverlay(init, startInEdit) {
   async function load() {
     if (!s.id) { refresh(); return; }
     clearTimeout(loadWatchdog);
+    clearTimeout(directTapTimer);
     if (player) { player.destroy(); player = null; }
     stage.replaceChildren();
     msg.textContent = 'Loading video…';
@@ -343,22 +357,28 @@ function openOverlay(init, startInEdit) {
         duration = player.getDuration() || 0;
         player.playVideo();
         watchLoading();
+        offerDirectTap();
       },
       onStateChange: (e) => {
         console.log('[youtube-looper] player state', e.data);
         playBtn.textContent = e.data === 1 ? '⏸' : '▶';
         if (e.data === 1) {
           clearTimeout(loadWatchdog);
+          clearTimeout(directTapTimer);
           msg.textContent = '';
           setPlayerInteractive(false);
           player.setPlaybackRate(s.speed);
-        } else if (e.data === 3 || e.data === -1 || e.data === 5) watchLoading();
+        } else if (e.data === 3 || e.data === -1 || e.data === 5) {
+          watchLoading();
+          offerDirectTap();
+        }
         if (e.data === 0 && s.loop) { seek(s.start || 0); player.playVideo(); }
       },
       onError: (e) => showError(ERRORS[e.data] || ('YouTube error ' + e.data + '.')),
       onAutoplayBlocked: () => {
         console.log('[youtube-looper] autoplay blocked');
         clearTimeout(loadWatchdog);
+        clearTimeout(directTapTimer);
         setPlayerInteractive(true);
         msg.textContent = 'Autoplay was blocked. Tap the YouTube player to start.';
       },
@@ -369,7 +389,7 @@ function openOverlay(init, startInEdit) {
       try {
         await loadYT();
         const q = new URLSearchParams({ enablejsapi: 1, controls: 1, playsinline: 1, rel: 0, modestbranding: 1, disablekb: 1,
-                                        fs: 0, iv_load_policy: 3, autoplay: 1, start: s.start || 0 });
+                                        fs: 0, iv_load_policy: 3, autoplay: 0, start: s.start || 0 });
         const h = el('iframe', null, null, stage);
         h.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
         h.src = `https://www.youtube.com/embed/${s.id}?${q}`;
@@ -418,7 +438,7 @@ function openOverlay(init, startInEdit) {
   document.addEventListener('keydown', onKey);
 
   function close() {
-    clearInterval(timer); clearTimeout(copiedTimer); clearTimeout(loadWatchdog);
+    clearInterval(timer); clearTimeout(copiedTimer); clearTimeout(loadWatchdog); clearTimeout(directTapTimer);
     document.removeEventListener('keydown', onKey);
     if (player && player.destroy) player.destroy();
     root.remove();
