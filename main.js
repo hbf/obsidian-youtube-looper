@@ -309,7 +309,13 @@ function openOverlay(init, startInEdit) {
       if (!player) return;
       const state = player.getPlayerState();
       if (state === 1 || state === 2 || state === 0) return;
-      showError('YouTube is still loading or buffering. Check the connection, then retry.');
+      const time = player.getCurrentTime();
+      const length = player.getDuration();
+      console.log('[youtube-looper] load timeout', 'state', state, 'time', time, 'duration', length);
+      setPlayerInteractive(true);
+      showError(state === 3
+        ? 'YouTube is buffering. Tap the player controls to retry, or open the video in YouTube.'
+        : 'YouTube did not start (player state ' + state + '). Tap the player controls or retry.');
     }, 18000);
   }
 
@@ -330,6 +336,7 @@ function openOverlay(init, startInEdit) {
     msg.textContent = 'Loading video…';
     const events = {
       onReady: () => {
+        console.log('[youtube-looper] player ready');
         msg.textContent = '';
         if (s.mute) player.mute(); else player.unMute();
         player.setPlaybackRate(s.speed);
@@ -338,6 +345,7 @@ function openOverlay(init, startInEdit) {
         watchLoading();
       },
       onStateChange: (e) => {
+        console.log('[youtube-looper] player state', e.data);
         playBtn.textContent = e.data === 1 ? '⏸' : '▶';
         if (e.data === 1) {
           clearTimeout(loadWatchdog);
