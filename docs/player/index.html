@@ -25,6 +25,7 @@
   var apiTimer = null;
   var playerTimer = null;
   var playerReady = false;
+  var videoTitle = '';
 
   function send(type, data) {
     if (window.parent === window) return;
@@ -39,11 +40,22 @@
     return;
   }
 
+  var oembed = new URL('https://www.youtube.com/oembed');
+  oembed.searchParams.set('url', 'https://www.youtube.com/watch?v=' + id);
+  oembed.searchParams.set('format', 'json');
+  fetch(oembed.href).then(function (response) {
+    if (!response.ok) throw new Error('title request failed');
+    return response.json();
+  }).then(function (data) {
+    if (typeof data.title === 'string') videoTitle = data.title;
+  }).catch(function () {});
+
   function status() {
     if (!player || !player.getCurrentTime) return;
     send('status', {
       time: player.getCurrentTime() || 0,
       duration: player.getDuration() || 0,
+      title: videoTitle,
       state: player.getPlayerState(),
       rate: player.getPlaybackRate ? player.getPlaybackRate() : 1,
     });

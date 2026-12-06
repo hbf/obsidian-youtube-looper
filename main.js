@@ -21,28 +21,68 @@ const ERRORS = {
 // https://youtu.be/ID?t=26&end=30&loop=1&mute=1&speed=0.75&ytl=1
 // Without the plugin, YouTube honors only t (start) and ignores the rest.
 function parseLink(href) {
-  let u;
-  try { u = new URL(href); } catch (e) { return null; }
-  if (u.searchParams.get('ytl') !== '1') return null;
-  const m = (u.hostname === 'youtu.be' && u.pathname.match(/^\/([\w-]{11})$/))
-         || (/(^|\.)youtube\.com$/.test(u.hostname) && u.pathname.match(/^\/(?:shorts|embed)\/([\w-]{11})$/))
-         || (/(^|\.)youtube\.com$/.test(u.hostname) && u.pathname === '/watch' && ['', u.searchParams.get('v')]);
-  if (!m || !/^[\w-]{11}$/.test(m[1])) return null;
+  const video = youtubeUrlInfo(href);
+  if (!video || !video.hasClip) return null;
+  const u = new URL(href);
   const q = u.searchParams;
   const num = (k) => { const v = parseInt(q.get(k), 10); return v >= 0 ? v : null; };
   return {
-    id: m[1], start: num('t') != null ? num('t') : num('start'), end: num('end'),
+    id: video.id, start: num('t') != null ? num('t') : num('start'), end: num('end'),
     loop: q.get('loop') === '1', mute: q.get('mute') === '1',
     speed: parseFloat(q.get('speed')) || 1,
   };
 }
 
+function youtubeUrlInfo(href) {
+  let u;
+  try { u = new URL(href); } catch (e) { return null; }
+  let id = null;
+  if (u.hostname === 'youtu.be') id = u.pathname.match(/^\/([\w-]{11})$/)?.[1] || null;
+  else if (/(^|\.)youtube\.com$/.test(u.hostname)) {
+    id = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{11})$/)?.[1]
+      || (u.pathname === '/watch' ? u.searchParams.get('v') : null);
+  }
+  if (!id || !/^[\w-]{11}$/.test(id)) return null;
+  return { id, href: u.href, hasClip: u.searchParams.get('ytl') === '1' };
+}
+
 // Any YouTube URL (shorts, youtu.be, watch, embed) -> state
 function parseAnyUrl(text) {
-  const m = text.match(/(?:youtu\.be\/|shorts\/|embed\/|[?&]v=)([\w-]{11})/);
-  if (!m) return null;
-  const t = text.match(/[?&](?:t|start)=(\d+)/);
-  return { id: m[1], start: t ? parseInt(t[1], 10) : null };
+  let normalized = String(text || '').trim();
+  if (!/^https?:\/\//i.test(normalized)) normalized = 'https://' + normalized.replace(/^\/\//, '');
+  const video = youtubeUrlInfo(normalized);
+  if (!video) return null;
+  const t = normalized.match(/[?&](?:t|start)=(\d+)/);
+  return { id: video.id, start: t ? parseInt(t[1], 10) : null };
+}
+
+function withClipMarker(href) {
+  const info = youtubeUrlInfo(href);
+  if (!info) return null;
+  const u = new URL(href);
+  u.searchParams.set('ytl', '1');
+  return u.href;
+}
+
+const youtubeTitleCache = new Map();
+const youtubeTitleRequests = new Map();
+
+function fetchYouTubeTitle(videoId) {
+  if (youtubeTitleCache.has(videoId)) return Promise.resolve(youtubeTitleCache.get(videoId));
+  if (youtubeTitleRequests.has(videoId)) return youtubeTitleRequests.get(videoId);
+  const endpoint = new URL('https://www.youtube.com/oembed');
+  endpoint.searchParams.set('url', `https://www.youtube.com/watch?v=${videoId}`);
+  endpoint.searchParams.set('format', 'json');
+  const request = Promise.resolve().then(() => fetch(endpoint.href)).then((response) => {
+    if (!response.ok) throw new Error('Could not retrieve the video title.');
+    return response.json();
+  }).then((data) => {
+    const title = typeof data.title === 'string' ? data.title : '';
+    if (title) youtubeTitleCache.set(videoId, title);
+    return title;
+  }).finally(() => youtubeTitleRequests.delete(videoId));
+  youtubeTitleRequests.set(videoId, request);
+  return request;
 }
 
 function buildLink(s) {
@@ -69,41 +109,38 @@ function updateClipUrl(href, s) {
   return u.toString();
 }
 
-const MARKDOWN_LINK_DESTINATION = /\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+[^)\n]*)?\)/g;
+const MARKDOWN_LINK_DESTINATION = /\[([^\]\n]*)\]\(\s*(<https?:\/\/[^>\n]+>|https?:\/\/[^\s)\n]+)(?:\s+[^)\n]*)?\)/g;
+const BARE_YOUTUBE_URL = /https?:\/\/[^\s<>()\[\]]+/g;
+const TIME_RANGE = /\b(?:\d{1,3}:)?\d{1,3}:\d{2}\s*[–—-]\s*(?:\d{1,3}:)?\d{1,3}:\d{2}\b/;
 
-function parseLabelTime(text) {
-  const pieces = text.split(/[:.]/).map(Number);
-  if (pieces.some((part) => !Number.isFinite(part))) return null;
-  if (pieces.length === 2) return pieces[0] * 60 + pieces[1];
-  if (pieces.length === 3) return pieces[0] * 3600 + pieces[1] * 60 + pieces[2];
-  return null;
+function ignoredSourceRanges(text) {
+  const ranges = [];
+  for (const regex of [/(`+)[^`\n]*?\1/g, /<\/?[A-Za-z][A-Za-z0-9-]*(?=[\s>/])[^>\n]*>/g]) {
+    regex.lastIndex = 0;
+    let match;
+    while ((match = regex.exec(text))) ranges.push([match.index, match.index + match[0].length]);
+  }
+  return ranges;
 }
 
-function formatLabelTime(seconds, sample) {
-  const parts = sample.split(/[:.]/);
-  const separators = sample.match(/[:.]/g) || [];
-  const total = Math.max(0, Math.floor(seconds));
-  const values = parts.length === 3
-    ? [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
-    : [Math.floor(total / 60), total % 60];
-  if (values.length === 2 && total >= 3600) return fmt(total);
-  return values.map((value, i) => String(value).padStart(parts[i].length, '0'))
-    .reduce((out, value, i) => i ? out + separators[i - 1] + value : value, '');
+function overlapsRange(ranges, from, to) {
+  return ranges.some(([a, b]) => from < b && to > a);
 }
 
-function updateLinkLabel(label, oldState, newState) {
-  const pattern = /\b((?:\d{1,3}:)?\d{1,3}[:.]\d{2})\s*([–—-])\s*((?:\d{1,3}:)?\d{1,3}[:.]\d{2})\b/g;
-  const matches = [...label.matchAll(pattern)];
-  if (!matches.length) return label;
-  if (matches.length !== 1) return null;
-  const match = matches[0];
-  const oldStart = oldState.start == null ? 0 : oldState.start;
-  if (parseLabelTime(match[1]) !== oldStart || parseLabelTime(match[3]) !== oldState.end) return null;
-  const firstAt = match[0].indexOf(match[1]);
-  const secondAt = match[0].lastIndexOf(match[3]);
-  const separator = match[0].slice(firstAt + match[1].length, secondAt);
-  const replacement = formatLabelTime(newState.start, match[1]) + separator + formatLabelTime(newState.end, match[3]);
-  return label.slice(0, match.index) + replacement + label.slice(match.index + match[0].length);
+function makeLinkLabel(base, s, useTime) {
+  let label = base || '';
+  if (useTime) {
+    const range = fmt(s.start) + '-' + fmt(s.end);
+    if (TIME_RANGE.test(label)) label = label.replace(TIME_RANGE, range);
+    else label = label ? label + ' ' + range : range;
+  }
+  return label;
+}
+
+function markdownLabel(existing, s, title, useTitle, useTime, fallback) {
+  const base = useTitle ? title : existing;
+  const label = makeLinkLabel(base || fallback || '', s, useTime);
+  return useTitle ? label.replace(/([\\[\]])/g, '\\$1') : label;
 }
 
 function canonicalUrl(href) {
@@ -119,9 +156,13 @@ function findSourceDestination(editor, source, href) {
   const matches = [];
   for (let lineNo = start; lineNo <= end; lineNo++) {
     const line = editor.getLine(lineNo);
+    const markdownRanges = [];
+    const ignored = ignoredSourceRanges(line);
     MARKDOWN_LINK_DESTINATION.lastIndex = 0;
     let match;
     while ((match = MARKDOWN_LINK_DESTINATION.exec(line))) {
+      markdownRanges.push([match.index, match.index + match[0].length]);
+      if (overlapsRange(ignored, match.index, match.index + match[0].length)) continue;
       const label = match[1];
       const captured = match[2];
       const wrapped = captured.startsWith('<') && captured.endsWith('>');
@@ -135,8 +176,20 @@ function findSourceDestination(editor, source, href) {
       matches.push({
         from: { line: lineNo, ch: match.index },
         to: { line: lineNo, ch: match.index + match[0].length },
-        text: match[0], label, labelFrom: 1, labelTo: 1 + label.length,
+        kind: 'markdown', text: match[0], label, labelFrom: 1, labelTo: 1 + label.length,
         urlFrom: ch - match.index, urlTo: ch - match.index + raw.length,
+      });
+    }
+    BARE_YOUTUBE_URL.lastIndex = 0;
+    let bare;
+    while ((bare = BARE_YOUTUBE_URL.exec(line))) {
+      let raw = bare[0];
+      while (/[.,!?;:]$/.test(raw)) raw = raw.slice(0, -1);
+      const from = bare.index, to = from + raw.length;
+      if (!raw || overlapsRange(ignored, from, to) || overlapsRange(markdownRanges, from, to) || canonicalUrl(raw) !== wanted) continue;
+      matches.push({
+        kind: 'bare', text: raw,
+        from: { line: lineNo, ch: from }, to: { line: lineNo, ch: to },
       });
     }
   }
@@ -152,6 +205,13 @@ function replaceSourceLink(target, href, label) {
   let text = target.text;
   for (const edit of edits) text = text.slice(0, edit.from) + edit.text + text.slice(edit.to);
   return text;
+}
+
+function convertSourceLink(target, href) {
+  if (!target || !href) return null;
+  return target.kind === 'markdown'
+    ? replaceSourceLink(target, href, target.label)
+    : `[${target.text}](${href})`;
 }
 
 function fmt(t) {
@@ -222,7 +282,7 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
   frame.src = u.href;
   host.appendChild(frame);
 
-  const st = { time: 0, duration: 0, state: -1 };
+  const st = { time: 0, duration: 0, state: -1, title: '' };
   let ready = false;
   const send = (d) => frame.contentWindow && frame.contentWindow.postMessage(Object.assign({ source: 'ytl' }, d), HOSTED_ORIGIN);
   const onMsg = (e) => {
@@ -232,6 +292,7 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
     if (m.type === 'ready') { ready = true; if (events.onReady) events.onReady(); }
     else if (m.type === 'status') {
       st.time = m.time; st.duration = m.duration;
+      if (m.title) st.title = m.title;
       if (m.state !== st.state) { st.state = m.state; if (events.onStateChange) events.onStateChange({ data: m.state }); }
     } else if (m.type === 'autoplay-blocked' && events.onAutoplayBlocked) events.onAutoplayBlocked();
     else if (m.type === 'error' && events.onError) events.onError({ data: m.code });
@@ -242,6 +303,7 @@ function createHostedPlayer(host, videoId, start, rate, muted, events) {
   return {
     getCurrentTime: () => st.time,
     getDuration: () => st.duration,
+    getTitle: () => st.title,
     getPlayerState: () => st.state,
     playVideo: () => send({ cmd: 'play' }),
     pauseVideo: () => send({ cmd: 'pause' }),
@@ -261,7 +323,7 @@ let current = null; // { close() }
 function openOverlay(init, startInEdit, source) {
   if (current) current.close();
 
-  const s = Object.assign({ id: null, start: null, end: null, loop: true, mute: false, speed: 1 }, init);
+  const s = Object.assign({ id: null, start: null, end: null, loop: true, mute: false, speed: 1, title: '' }, init);
   let edit = !!startInEdit;
   let mode = 'play';          // 'start' | 'end' | 'play' (edit mode)
   let player = null, timer = null;
@@ -313,16 +375,29 @@ function openOverlay(init, startInEdit, source) {
 
   // edit panel
   const panel = el('div', 'ytl-panel', null, root);
+  let useTitle = false, useTime = true;
+  const checkbox = (label, value, parent, onChange) => {
+    const wrapper = el('label', 'ytl-toggle', null, parent);
+    const input = el('input', null, null, wrapper);
+    input.type = 'checkbox'; input.checked = value;
+    el('span', null, label, wrapper);
+    input.onchange = () => onChange(input.checked);
+    return input;
+  };
   const modes = el('div', 'ytl-row', null, panel);
   const startBtn = el('button', 'ytl-btn ytl-grow', 'Start', modes);
   const endBtn = el('button', 'ytl-btn ytl-grow', 'End', modes);
   const playModeBtn = el('button', 'ytl-btn ytl-grow', 'Play', modes);
-  const actions = el('div', 'ytl-row', null, panel);
-  const copyBtn = el('button', 'ytl-btn ytl-grow', 'Copy Link & Close', actions);
-  const updateBtn = el('button', 'ytl-btn ytl-grow', 'Update & Close', actions);
-  const opts = el('div', 'ytl-row', null, panel);
-  const loopBtn = el('button', 'ytl-btn ytl-grow', '', opts);
-  const muteBtn = el('button', 'ytl-btn ytl-grow', '', opts);
+  const actionArea = el('div', 'ytl-actions-area', null, panel);
+  const actions = el('div', 'ytl-action-buttons', null, actionArea);
+  const copyBtn = el('button', 'ytl-btn', 'Copy Link & Close', actions);
+  const updateBtn = el('button', 'ytl-btn', 'Update & Close', actions);
+  const actionToggles = el('div', 'ytl-toggles ytl-action-toggles', null, actionArea);
+  const titleInput = checkbox('Use Title', useTitle, actionToggles, (value) => { useTitle = value; refresh(); });
+  const timeInput = checkbox('Use Time', useTime, actionToggles, (value) => { useTime = value; refresh(); });
+  const opts = el('div', 'ytl-toggles', null, panel);
+  const loopInput = checkbox('Loop', s.loop, opts, (value) => { s.loop = value; refresh(); });
+  const muteInput = checkbox('Mute', s.mute, opts, (value) => { s.mute = value; if (player) (s.mute ? player.mute() : player.unMute()); refresh(); });
 
   const valid = () => s.start != null && s.end != null && s.start < s.end;
 
@@ -348,14 +423,14 @@ function openOverlay(init, startInEdit, source) {
     endBtn.setAttribute('aria-pressed', String(mode === 'end'));
     playModeBtn.setAttribute('aria-pressed', String(mode === 'play'));
     playModeBtn.title = 'Play mode: scrubbing moves the playback head without changing Start or End.';
-    copyBtn.disabled = !valid();
-    const labelCanUpdate = sourceTarget && updateLinkLabel(sourceTarget.label, parseLink(source.href), s) != null;
-    updateBtn.disabled = !valid() || !sourceTarget || !labelCanUpdate;
-    updateBtn.title = labelCanUpdate ? 'Update the source Markdown link (undo with Cmd/Ctrl+Z).' : 'Source link or time range cannot be matched safely; use Copy Link instead.';
-    updateBtn.textContent = 'Update & Close';
-    copyBtn.textContent = 'Copy Link & Close';
-    loopBtn.textContent = 'Loop ' + (s.loop ? 'on' : 'off');
-    muteBtn.textContent = s.mute ? 'Muted' : 'Sound on';
+    titleInput.checked = useTitle; timeInput.checked = useTime;
+    loopInput.checked = s.loop; muteInput.checked = s.mute;
+    titleInput.disabled = !s.title;
+    titleInput.title = s.title ? 'Use the YouTube video title as the link text.' : 'The YouTube title is not available yet.';
+    copyBtn.disabled = !valid() || (useTitle && !s.title);
+    updateBtn.disabled = !valid() || !sourceTarget || (useTitle && !s.title);
+    updateBtn.title = sourceTarget ? 'Update the source Markdown link and close the player.' : 'Update is available when this player was opened from a Markdown link.';
+    copyBtn.title = useTitle && !s.title ? 'The video title is not available yet.' : '';
     speedBtns.forEach((b, i) => b.classList.toggle('ytl-on', RATES[i] === s.speed));
   }
 
@@ -387,6 +462,8 @@ function openOverlay(init, startInEdit, source) {
 
   function tick() {
     if (!player || !player.getCurrentTime) return;
+    const title = player.getTitle ? player.getTitle() : '';
+    if (title && title !== s.title) { s.title = title; refresh(); }
     if (!duration) duration = player.getDuration() || 0;
     if (Date.now() > holdUntil) pos = player.getCurrentTime();
     const playing = player.getPlayerState() === 1;
@@ -454,6 +531,10 @@ function openOverlay(init, startInEdit, source) {
 
   async function load() {
     if (!s.id) { refresh(); return; }
+    const titleVideoId = s.id;
+    if (!useHosted()) fetchYouTubeTitle(titleVideoId).then((title) => {
+      if (s.id === titleVideoId && title) { s.title = title; refresh(); }
+    }).catch(() => { /* Title is optional; playback can continue without it. */ });
     clearTimeout(loadWatchdog);
     clearTimeout(directTapTimer);
     if (player) { player.destroy(); player = null; }
@@ -462,7 +543,7 @@ function openOverlay(init, startInEdit, source) {
     const events = {
       onReady: () => {
         console.log('[youtube-looper] player ready');
-        msg.textContent = useHosted() ? 'If it stays loading, scrub YouTube’s timeline slightly, then tap its bottom Play control.' : '';
+        msg.textContent = useHosted() ? 'If it stays loading, manually scrub YouTube’s timeline, then tap Play directly.' : '';
         if (s.mute) player.mute(); else player.unMute();
         player.setPlaybackRate(s.speed);
         duration = player.getDuration() || 0;
@@ -520,7 +601,7 @@ function openOverlay(init, startInEdit, source) {
   loadBtn.onclick = () => {
     const p = parseAnyUrl(urlIn.value);
     if (!p) { msg.textContent = 'Not a YouTube URL.'; return; }
-    s.id = p.id; s.start = p.start; s.end = null; mode = 'play'; load();
+    s.id = p.id; s.start = p.start; s.end = null; s.title = ''; mode = 'play'; load();
   };
   playBtn.onclick = () => {
     if (!player) return;
@@ -532,7 +613,8 @@ function openOverlay(init, startInEdit, source) {
   endBtn.onclick = () => enterMode('end');
   playModeBtn.onclick = () => enterMode('play');
   copyBtn.onclick = async () => {
-    const link = `[YouTube ${fmt(s.start)}–${fmt(s.end)}](${buildLink(s)})`;
+    const label = markdownLabel('', s, s.title, useTitle, useTime, 'YouTube');
+    const link = `[${label}](${buildLink(s)})`;
     try { await navigator.clipboard.writeText(link); }
     catch (e) {
       const ta = el('textarea', null, link, document.body);
@@ -544,15 +626,13 @@ function openOverlay(init, startInEdit, source) {
     const target = source && source.getTarget ? source.getTarget() : null;
     const href = source && source.href;
     const replacement = href && updateClipUrl(href, s);
-    const label = target && updateLinkLabel(target.label, parseLink(href), s);
-    if (!target || label == null || !replacement || !source.replace) return;
+    const label = target && markdownLabel(target.label, s, s.title, useTitle, useTime, target.label);
+    if (!target || !replacement || !source.replace) return;
     const linkText = replaceSourceLink(target, replacement, label);
     if (!source.replace(target, linkText)) return;
     source.href = replacement;
     close();
   };
-  loopBtn.onclick = () => { s.loop = !s.loop; refresh(); };
-  muteBtn.onclick = () => { s.mute = !s.mute; if (player) (s.mute ? player.mute() : player.unMute()); refresh(); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
 
@@ -570,13 +650,12 @@ function openOverlay(init, startInEdit, source) {
   load();
 }
 
-/* ---------- Live Preview thumbnails ---------- */
+/* ---------- Live Preview thumbnails and link conversion buttons ---------- */
 
-const LINK_RE = /\[[^\]]*\]\((https:\/\/(?:youtu\.be|www\.youtube\.com)\/[^)\s]*[?&]ytl=1[^)\s]*)\)/g;
 const liveEditorViews = new Set();
 const readingSources = new WeakMap();
 
-function livePreviewThumbs() {
+function livePreviewDecorations() {
   const { ViewPlugin, Decoration, WidgetType } = require('@codemirror/view');
 
   class Thumb extends WidgetType {
@@ -592,15 +671,79 @@ function livePreviewThumbs() {
     ignoreEvent() { return false; }
   }
 
+  class ConvertButton extends WidgetType {
+    constructor(href) { super(); this.href = href; }
+    eq(other) { return other.href === this.href; }
+    toDOM() {
+      const button = el('button', 'ytl-convert-btn', '+');
+      button.type = 'button';
+      button.title = 'Convert to a YouTube Looper link';
+      button.setAttribute('aria-label', 'Convert to a YouTube Looper link');
+      button.setAttribute('data-ytl-convert-href', this.href);
+      return button;
+    }
+    ignoreEvent() { return false; }
+  }
+
+  function codeFenceRanges(doc) {
+    const ranges = [];
+    let fence = null, fenceStart = 0;
+    for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
+      const text = doc.line(lineNo).text;
+      if (!fence) {
+        const opening = text.match(/^\s{0,3}(`{3,}|~{3,})(?:\s.*)?$/);
+        if (opening) { fence = { char: opening[1][0], length: opening[1].length }; fenceStart = lineNo - 1; }
+      } else {
+        const closing = text.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
+        if (closing && closing[1][0] === fence.char && closing[1].length >= fence.length) {
+          ranges.push([fenceStart, lineNo - 1]);
+          fence = null;
+        }
+      }
+    }
+    if (fence) ranges.push([fenceStart, doc.lines - 1]);
+    return ranges;
+  }
+
   function build(view) {
     const ranges = [];
+    const codeRanges = codeFenceRanges(view.state.doc);
     for (const { from, to } of view.visibleRanges) {
       const text = view.state.doc.sliceString(from, to);
-      LINK_RE.lastIndex = 0;
+      const markdownRanges = [];
+      const ignored = ignoredSourceRanges(text);
+      const editor = {
+        lineCount: () => view.state.doc.lines,
+        getLine: (lineNo) => view.state.doc.line(lineNo + 1).text,
+      };
+      MARKDOWN_LINK_DESTINATION.lastIndex = 0;
       let m;
-      while ((m = LINK_RE.exec(text))) {
-        const p = parseLink(m[1]);
-        if (p) ranges.push(Decoration.widget({ widget: new Thumb(m[1], p.id), side: 1 }).range(from + m.index + m[0].length));
+      while ((m = MARKDOWN_LINK_DESTINATION.exec(text))) {
+        const lineNo = view.state.doc.lineAt(from + m.index).number - 1;
+        if (overlapsRange(codeRanges, lineNo, lineNo + 1)) continue;
+        markdownRanges.push([m.index, m.index + m[0].length]);
+        if (overlapsRange(ignored, m.index, m.index + m[0].length)) continue;
+        const captured = m[2];
+        const href = captured.startsWith('<') && captured.endsWith('>') ? captured.slice(1, -1) : captured;
+        const video = youtubeUrlInfo(href);
+        if (!video) continue;
+        const clip = parseLink(href);
+        const sourceLine = view.state.doc.lineAt(from + m.index).number - 1;
+        if (!clip && !findSourceDestination(editor, { lineStart: sourceLine, lineEnd: sourceLine }, href)) continue;
+        const widget = clip ? new Thumb(href, clip.id) : new ConvertButton(href);
+        ranges.push(Decoration.widget({ widget, side: 1 }).range(from + m.index + m[0].length));
+      }
+      BARE_YOUTUBE_URL.lastIndex = 0;
+      while ((m = BARE_YOUTUBE_URL.exec(text))) {
+        const lineNo = view.state.doc.lineAt(from + m.index).number - 1;
+        if (overlapsRange(codeRanges, lineNo, lineNo + 1)) continue;
+        let href = m[0];
+        while (/[.,!?;:]$/.test(href)) href = href.slice(0, -1);
+        if (!href || overlapsRange(ignored, m.index, m.index + href.length) || overlapsRange(markdownRanges, m.index, m.index + href.length)) continue;
+        if (!youtubeUrlInfo(href)) continue;
+        const sourceLine = view.state.doc.lineAt(from + m.index).number - 1;
+        if (!findSourceDestination(editor, { lineStart: sourceLine, lineEnd: sourceLine }, href)) continue;
+        ranges.push(Decoration.widget({ widget: new ConvertButton(href), side: 1 }).range(from + m.index + href.length));
       }
     }
     return Decoration.set(ranges, true);
@@ -618,7 +761,7 @@ function livePreviewThumbs() {
 module.exports = class YouTubeLooper extends Plugin {
   onload() {
     console.log('[youtube-looper] loaded');
-    // Reading view: show a thumbnail inside each clip link.
+    // Reading view: show clip thumbnails and conversion buttons for ordinary URLs.
     const sourceFor = (path, lineStart, lineEnd, href, cmView) => {
       if (!path || lineStart == null || lineEnd == null) return null;
       const source = { path, lineStart, lineEnd, href };
@@ -640,47 +783,75 @@ module.exports = class YouTubeLooper extends Plugin {
       return source;
     };
 
+    const sourceAtElement = (element, href) => {
+      const view = [...liveEditorViews].find((candidate) => candidate.dom.contains(element));
+      if (!view) return null;
+      try {
+        const line = view.state.doc.lineAt(view.posAtDOM(element)).number - 1;
+        const leaf = this.app.workspace.getLeavesOfType('markdown').find((item) => item.view.editor && item.view.editor.cm === view);
+        return leaf && sourceFor(leaf.view.file.path, line, line, href, view);
+      } catch (e) { return null; }
+    };
+
     this.registerMarkdownPostProcessor((container, context) => {
       container.querySelectorAll('a').forEach((a) => {
-        const p = parseLink(a.getAttribute('href') || '');
-        if (!p) return;
+        const href = a.getAttribute('href') || '';
+        const video = youtubeUrlInfo(href);
+        if (!video) return;
+        const p = parseLink(href);
         let source = null;
         try {
           const section = context.getSectionInfo(a);
           if (section) source = sourceFor(context.sourcePath, section.lineStart, section.lineEnd, a.href);
         } catch (e) { /* Rendered link can still be played and copied. */ }
+        const target = source && source.getTarget();
         if (source) readingSources.set(a, source);
-        if (a.classList.contains('ytl-link')) return;
-        a.classList.add('ytl-link');
-        const thumb = el('span', 'ytl-thumb');
-        const img = el('img', null, null, thumb);
-        img.loading = 'lazy';
-        img.src = `https://i.ytimg.com/vi/${p.id}/hqdefault.jpg`;
-        a.prepend(thumb);
+        if (p && (!target || target.kind === 'markdown')) {
+          if (a.classList.contains('ytl-link')) return;
+          a.classList.add('ytl-link');
+          const thumb = el('span', 'ytl-thumb');
+          const img = el('img', null, null, thumb);
+          img.loading = 'lazy';
+          img.src = `https://i.ytimg.com/vi/${p.id}/hqdefault.jpg`;
+          a.prepend(thumb);
+          if (source) readingSources.set(thumb, source);
+          return;
+        }
+        if (!target || a.nextElementSibling?.classList.contains('ytl-convert-btn')) return;
+        const button = el('button', 'ytl-convert-btn', '+');
+        button.type = 'button';
+        button.title = 'Convert to a YouTube Looper link';
+        button.setAttribute('aria-label', 'Convert to a YouTube Looper link');
+        button.setAttribute('data-ytl-convert-href', a.href);
+        readingSources.set(button, source);
+        a.after(button);
       });
     });
 
-    // Live Preview: a thumbnail widget after each clip link (CodeMirror 6, provided by Obsidian).
-    this.registerEditorExtension(livePreviewThumbs());
+    // Live Preview: thumbnails and conversion buttons in CodeMirror 6.
+    this.registerEditorExtension(livePreviewDecorations());
 
-    // Reading view and Live Preview: tapping a clip link or thumbnail opens the overlay.
+    // Convert plain/unmarked YouTube URLs, or open an existing Markdown clip link.
     this.registerDomEvent(document, 'click', (e) => {
-      const a = e.target.closest && e.target.closest('a, [data-ytl-href]');
-      const p = a && parseLink(a.getAttribute('href') || a.getAttribute('data-ytl-href') || '');
-      if (!p) return;
-      e.preventDefault();
-      e.stopPropagation();
-      let source = readingSources.get(a) || null;
-      if (!source) {
-        const view = [...liveEditorViews].find((candidate) => candidate.dom.contains(a));
-        if (view) {
-          try {
-            const line = view.state.doc.lineAt(view.posAtDOM(a)).number - 1;
-            const leaf = this.app.workspace.getLeavesOfType('markdown').find((item) => item.view.editor && item.view.editor.cm === view);
-            source = leaf && sourceFor(leaf.view.file.path, line, line, a.getAttribute('href') || a.getAttribute('data-ytl-href'), view);
-          } catch (err) { /* Keep playback available if the editor position is unavailable. */ }
-        }
+      const convert = e.target.closest && e.target.closest('[data-ytl-convert-href]');
+      if (convert) {
+        e.preventDefault(); e.stopPropagation();
+        const href = convert.getAttribute('data-ytl-convert-href');
+        const source = readingSources.get(convert) || sourceAtElement(convert, href);
+        const target = source && source.getTarget();
+        const replacement = withClipMarker(href);
+        const linkText = convertSourceLink(target, replacement);
+        if (target && linkText && source.replace(target, linkText)) return;
       }
+
+      const a = e.target.closest && e.target.closest('a, [data-ytl-href]');
+      const href = a && (a.getAttribute('href') || a.getAttribute('data-ytl-href') || '');
+      const p = href && parseLink(href);
+      if (!p) return;
+      const source = readingSources.get(a) || sourceAtElement(a, href);
+      const target = source && source.getTarget();
+      if (target && target.kind !== 'markdown') return;
+      e.preventDefault(); e.stopPropagation();
       openOverlay(p, false, source);
     }, true);
 

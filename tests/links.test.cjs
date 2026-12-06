@@ -10,22 +10,27 @@ function loadHelpers() {
   const pluginPath = path.join(__dirname, '..', 'main.js');
   const pluginSource = fs.readFileSync(pluginPath, 'utf8');
   const module = { exports: {} };
+  const fetchCalls = [];
   class Plugin {}
   class MarkdownView {}
-  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, updateLinkLabel, findSourceDestination, replaceSourceLink };';
+  const exposed = '\nmodule.exports.__testHelpers = { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle };';
   vm.runInNewContext(pluginSource + exposed, {
     module,
     URL,
     URLSearchParams,
+    fetch(url) {
+      fetchCalls.push(url);
+      return Promise.resolve({ ok: true, json: async () => ({ title: 'Sample video title' }) });
+    },
     require(name) {
       if (name === 'obsidian') return { Plugin, MarkdownView };
       throw new Error(`Unexpected module: ${name}`);
     },
   }, { filename: pluginPath });
-  return module.exports.__testHelpers;
+  return { ...module.exports.__testHelpers, fetchCalls };
 }
 
-const { parseLink, updateClipUrl, updateLinkLabel, findSourceDestination, replaceSourceLink } = loadHelpers();
+const { parseLink, updateClipUrl, youtubeUrlInfo, withClipMarker, markdownLabel, findSourceDestination, replaceSourceLink, convertSourceLink, fetchYouTubeTitle, fetchCalls } = loadHelpers();
 
 function mockEditor(...lines) {
   return { lineCount: () => lines.length, getLine: (line) => lines[line] };
@@ -63,16 +68,51 @@ test('rejects ambiguous or stale Markdown source links', () => {
   const href = 'https://youtu.be/jNQXAC9IVRw?t=116&end=122&ytl=1';
   assert.equal(findSourceDestination(mockEditor(`[a](${href}) [b](${href})`), { lineStart: 0, lineEnd: 0 }, href), null);
   assert.equal(findSourceDestination(mockEditor(`[a](${href})`), { lineStart: 0, lineEnd: 0 }, href + '&other=1'), null);
+  assert.equal(findSourceDestination(mockEditor(`\`${href}\``), { lineStart: 0, lineEnd: 0 }, href), null);
+  assert.equal(findSourceDestination(mockEditor(`<a href="${href}">video</a>`), { lineStart: 0, lineEnd: 0 }, href), null);
 });
 
-test('updates only an exact existing timestamp range in the Markdown label', () => {
-  const oldState = { start: 116, end: 122 };
-  const newState = { start: 130, end: 145 };
-  assert.equal(updateLinkLabel('My clip 1:56-2.02', oldState, newState), 'My clip 2:10-2.25');
-  assert.equal(updateLinkLabel('My clip 1:56–2:02', oldState, newState), 'My clip 2:10–2:25');
-  assert.equal(updateLinkLabel('My clip 1:57-2:02', oldState, newState), null);
-  assert.equal(updateLinkLabel('My clip 1:56-2:02 and 3:00-3:30', oldState, newState), null);
-  assert.equal(updateLinkLabel('An untimed label', oldState, newState), 'An untimed label');
+test('detects supported YouTube URLs and adds ytl=1 without dropping other parameters', () => {
+  const original = 'https://m.youtube.com/watch?v=jNQXAC9IVRw&t=5&list=PL123';
+  assert.equal(youtubeUrlInfo(original).id, 'jNQXAC9IVRw');
+  const converted = new URL(withClipMarker(original));
+  assert.equal(converted.searchParams.get('ytl'), '1');
+  assert.equal(converted.searchParams.get('t'), '5');
+  assert.equal(converted.searchParams.get('list'), 'PL123');
+  assert.equal(youtubeUrlInfo('https://example.com/watch?v=jNQXAC9IVRw'), null);
+  assert.equal(parseLink(original), null, 'ordinary YouTube URLs without ytl=1 are not clip previews');
+});
+
+test('Use Title and Use Time create predictable link labels', () => {
+  const clip = { start: 83, end: 132, loop: true, mute: false, speed: 1 };
+  assert.equal(markdownLabel('', clip, 'A video', true, true, 'YouTube'), 'A video 1:23-2:12');
+  assert.equal(markdownLabel('', clip, 'A video', true, false, 'YouTube'), 'A video');
+  assert.equal(markdownLabel('', clip, '', false, true, 'YouTube'), 'YouTube 1:23-2:12');
+  assert.equal(markdownLabel('Existing label', clip, '', false, false, ''), 'Existing label');
+  assert.equal(markdownLabel('', { start: 4343, end: 7943 }, '', false, true, 'YouTube'), 'YouTube 1:12:23-2:12:23');
+  assert.equal(markdownLabel('', clip, 'A [title]', true, false, 'YouTube'), 'A \\[title\\]');
+});
+
+test('retrieves and caches the YouTube title for Use Title', async () => {
+  assert.equal(await fetchYouTubeTitle('jNQXAC9IVRw'), 'Sample video title');
+  assert.equal(await fetchYouTubeTitle('jNQXAC9IVRw'), 'Sample video title');
+  assert.equal(fetchCalls.length, 1);
+  const request = new URL(fetchCalls[0]);
+  assert.equal(request.origin, 'https://www.youtube.com');
+  assert.equal(request.pathname, '/oembed');
+  assert.equal(request.searchParams.get('format'), 'json');
+});
+
+test('finds and wraps bare URLs, while preserving existing Markdown link text', () => {
+  const href = 'https://youtu.be/jNQXAC9IVRw?t=5';
+  const bare = findSourceDestination(mockEditor(`Watch ${href}.`), { lineStart: 0, lineEnd: 0 }, href);
+  assert.equal(bare.kind, 'bare');
+  assert.equal(convertSourceLink(bare, withClipMarker(href)), `[${href}](https://youtu.be/jNQXAC9IVRw?t=5&ytl=1)`);
+
+  const markdown = `[My label](${href})`;
+  const target = findSourceDestination(mockEditor(markdown), { lineStart: 0, lineEnd: 0 }, href);
+  assert.equal(target.kind, 'markdown');
+  assert.equal(convertSourceLink(target, withClipMarker(href)), `[My label](https://youtu.be/jNQXAC9IVRw?t=5&ytl=1)`);
 });
 
 test('replaces label and URL together while keeping the rest of the Markdown link', () => {

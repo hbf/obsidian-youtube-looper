@@ -17,6 +17,13 @@
 .ytl-input { flex: 1; min-width: 0; }
 .ytl-panel { display: none; flex-direction: column; gap: 8px; }
 .ytl-edit .ytl-panel { display: flex; }
+.ytl-actions-area { display: flex; align-items: center; gap: 12px; }
+.ytl-action-buttons { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 6px; }
+.ytl-action-buttons .ytl-btn { min-height: 40px; padding: 8px 10px; }
+.ytl-toggles { display: flex; align-items: center; gap: 14px; }
+.ytl-action-toggles { min-width: 96px; flex-direction: column; align-items: flex-start; gap: 2px; }
+.ytl-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; font-size: 14px; white-space: nowrap; }
+.ytl-toggle input { width: 18px; height: 18px; margin: 0; accent-color: #1a73e8; }
 .ytl-overlay .ytl-btn {
   background: #2a2a2a; color: #fff; border: 1px solid #555; border-radius: 8px;
   padding: 10px 12px; min-height: 44px; box-shadow: none; font-size: 15px;
@@ -35,3 +42,11 @@ a.ytl-link { display: inline-block; }
   font-size: 32px; color: #fff; text-shadow: 0 0 6px #000;
 }
 .ytl-overlay .ytl-btn.ytl-small { padding: 8px 2px; font-size: 13px; min-width: 0; }
+.ytl-convert-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 22px; height: 22px; margin-left: 5px; padding: 0 5px;
+  border: 1px solid var(--interactive-accent, #1a73e8); border-radius: 5px;
+  background: transparent; color: var(--text-normal, inherit); font: inherit;
+  font-size: 13px; line-height: 1; cursor: pointer; vertical-align: middle;
+}
+.ytl-convert-btn:hover { background: var(--background-modifier-hover, rgba(127, 127, 127, 0.2)); }
